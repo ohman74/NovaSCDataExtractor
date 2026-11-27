@@ -129,6 +129,24 @@ def _assemble_game2_xml(records_root, output_path):
                 if not fname.endswith(".xml"):
                     continue
                 fpath = os.path.join(root, fname)
+                # Very large records (PTU 5.0's FTL_CareerBoard is 4.9 GB)
+                # exceed expat's 2 GB single-buffer limit for ET.fromstring
+                # and would not fit comfortably in memory anyway, so they are
+                # validated and copied in chunks instead.
+                try:
+                    is_large = os.path.getsize(fpath) > _LARGE_RECORD_BYTES
+                except OSError:
+                    skipped_count += 1
+                    continue
+                if is_large:
+                    status = _append_large_record(fpath, out)
+                    if status == "ok":
+                        file_count += 1
+                    elif status == "malformed":
+                        malformed.append(fpath)
+                    else:
+                        skipped_count += 1
+                    continue
                 try:
                     with open(fpath, "r", encoding="utf-8") as inp:
                         content = inp.read()
@@ -165,6 +183,67 @@ def _assemble_game2_xml(records_root, output_path):
         if len(malformed) > 5:
             print(f"    ... +{len(malformed) - 5} more")
     return file_count
+
+
+# Records above this size are validated and copied in chunks by
+# `_append_large_record` rather than read whole into a string.
+_LARGE_RECORD_BYTES = 256 * 1024 * 1024
+_CHUNK_CHARS = 16 * 1024 * 1024
+
+
+def _append_large_record(fpath, out):
+    """Validate a large per-record file by feeding it to an XML parser in
+    chunks, then append it to `out` (minus any XML declaration) in chunks.
+
+    Two passes over the file so a malformed record never leaves partial
+    content in the assembled Game2.xml. Returns "ok", "malformed" or
+    "unreadable".
+    """
+    import shutil
+    import xml.etree.ElementTree as ET
+
+    # Pass 1: well-formedness. XMLParser.feed has no total-size limit, unlike
+    # ET.fromstring which hands expat the whole string in one call. The
+    # no-op target keeps memory flat (a TreeBuilder would build the tree).
+    parser = ET.XMLParser(target=_NullTarget())
+    try:
+        with open(fpath, "r", encoding="utf-8") as inp:
+            while True:
+                chunk = inp.read(_CHUNK_CHARS)
+                if not chunk:
+                    break
+                parser.feed(chunk)
+        parser.close()
+    except ET.ParseError:
+        return "malformed"
+    except (OSError, UnicodeDecodeError):
+        return "unreadable"
+
+    # Pass 2: copy, dropping a leading XML declaration line like the
+    # small-file path does.
+    with open(fpath, "r", encoding="utf-8") as inp:
+        first = inp.readline()
+        if not first.startswith("<?xml"):
+            out.write(first)
+        shutil.copyfileobj(inp, out, _CHUNK_CHARS)
+    out.write("\n")
+    return "ok"
+
+
+class _NullTarget:
+    """XMLParser target that discards every event (validation only)."""
+
+    def start(self, tag, attrib):
+        pass
+
+    def end(self, tag):
+        pass
+
+    def data(self, data):
+        pass
+
+    def close(self):
+        return None
 
 
 def convert_entities(config, entity_files, max_workers=4):

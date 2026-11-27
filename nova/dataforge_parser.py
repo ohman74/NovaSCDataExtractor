@@ -275,6 +275,10 @@ def stream_parse_dataforge(xml_path, cache_dir=None):
     total_elements = 0
     inv_count = 0
     in_record = False  # Track if inside any top-level record that needs children preserved
+    # Open-element stack while inside a ContractGenerator record (None
+    # outside one). Used to drop unused MissionProperty subtrees from their
+    # parent as soon as they close; see the pruning block below.
+    cg_stack = None
 
     context = ET.iterparse(xml_path, events=("start", "end"))
     root = None  # DataForge root; records are its direct children
@@ -285,11 +289,31 @@ def stream_parse_dataforge(xml_path, cache_dir=None):
         if event == "start":
             if root is None:
                 root = elem
-            if elem.get("__type") in _RECORD_TYPES:
+            elem_type_start = elem.get("__type")
+            if elem_type_start in _RECORD_TYPES:
                 in_record = True
+            if elem_type_start == "ContractGenerator":
+                cg_stack = [elem]
+            elif cg_stack is not None:
+                cg_stack.append(elem)
             continue
 
         # event == "end"
+        if cg_stack is not None:
+            cg_stack.pop()
+            # ContractGenerator records are kept whole until they close, but
+            # the only MissionProperty the contract walk reads is
+            # `MissionLocation_BP`. Every other property override is dropped
+            # as soon as it closes. Without this, PTU 5.0's FTL_CareerBoard
+            # (4.9 GB of DropoffLocation/PickupLocation overrides across 16
+            # contracts) would be built into memory as one element tree.
+            if (elem.tag == "MissionProperty"
+                    and elem.get("missionVariableName") != "MissionLocation_BP"
+                    and cg_stack):
+                cg_stack[-1].remove(elem)
+                continue
+            if not cg_stack:
+                cg_stack = None
         if total_elements % 4000000 == 0:
             elapsed = time.time() - start
             print(f"  {total_elements:,} elements | {entity_count} entities | "
