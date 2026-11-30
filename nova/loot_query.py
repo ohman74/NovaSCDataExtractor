@@ -36,6 +36,31 @@ def _find(data, needle):
             if low in v["className"].lower() or low in (v["name"] or "").lower()]
 
 
+def _worn_by(data, class_name):
+    """NPC types whose default loadout includes the item, likeliest first."""
+    out = []
+    for actor, gear in data.get("npcLoadouts", {}).items():
+        for g in gear:
+            if g["item"] == class_name:
+                out.append({"actor": actor, "chance": g["chance"], "group": g["group"]})
+    return sorted(out, key=lambda s: (-s["chance"], s["actor"]))
+
+
+def _actor_places(data, actor):
+    """Readable spawn places for an actor, from npcLocations."""
+    out = set()
+    templates = data.get("locationTemplates", {})
+    for hit in data.get("npcLocations", {}).get(actor, []):
+        t = templates.get(hit["template"], {})
+        label = t.get("name") or hit["template"]
+        bodies = sorted({f"{p['system']} / {p['body']}" for p in t.get("places", [])})
+        where = ", ".join(bodies) if bodies else (
+            ", ".join(t.get("systems", [])) + " (system tag only)" if t.get("systems")
+            else "not placed in any system container")
+        out.add(f"{label}: {where}")
+    return sorted(out)
+
+
 def _report(data, guid, item, verbose):
     print(f"\n{item['name']}  ({item['className']})")
     print(f"  {guid}")
@@ -61,6 +86,7 @@ def _report(data, guid, item, verbose):
     by_body = collections.defaultdict(lambda: {"containers": 0, "presets": set()})
     unplaced = set()
     actors = [s["actor"] for s in sources if s.get("kind") == "actor"]
+    worn = _worn_by(data, item["className"]) if item.get("wornBy") else []
     for src in sources:
         if src.get("kind") == "actor":
             continue
@@ -90,7 +116,7 @@ def _report(data, guid, item, verbose):
                   f"{len(slot['presets'])} loot presets")
             if verbose:
                 for p in sorted(slot["presets"]):
-                    cfgs = next((s["configs"] for s in sources if s["preset"] == p), [])
+                    cfgs = next((s["configs"] for s in sources if s.get("preset") == p), [])
                     print(f"      {p}: {', '.join(cfgs[:6])}"
                           + (" ..." if len(cfgs) > 6 else ""))
     if actors:
@@ -100,6 +126,24 @@ def _report(data, guid, item, verbose):
             print(f"    {a}")
         if not verbose and len(actors) > 8:
             print(f"    ... and {len(actors) - 8} more (-v for all)")
+    if worn:
+        # Chances assume each loadout roll is uniform over its options; the
+        # data carries no weights, so treat them as estimates.
+        print(f"\n  Worn or carried by {len(worn)} NPC types (strip it off the body):")
+        for s in (worn if verbose else worn[:8]):
+            print(f"    {s['actor']}: ~{s['chance']:.0%} ({s['group'] or 'loadout'})")
+            if verbose:
+                for place in _actor_places(data, s["actor"]):
+                    print(f"      at {place}")
+        if not verbose and len(worn) > 8:
+            print(f"    ... and {len(worn) - 8} more (-v for all)")
+        places = sorted({p for s in worn for p in _actor_places(data, s["actor"])})
+        if places and not verbose:
+            print(f"\n  Those NPCs spawn at {len(places)} location templates:")
+            for p in places[:10]:
+                print(f"    {p}")
+            if len(places) > 10:
+                print(f"    ... and {len(places) - 10} more (-v per NPC)")
 
     if unplaced:
         print(f"\n  Matched but unplaced presets (dev content): {len(unplaced)}")

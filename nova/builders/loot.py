@@ -24,6 +24,8 @@ import os
 import re
 
 from ..loot_match import TagIndex, LootModel
+from ..npc_loadouts import LoadoutFiles, NpcLoadouts
+from ..npc_locations import SpawnIndex, system_tags, template_name
 from ..socpak_parser import build_socpak_loot_index, resolve_placements
 from ..utils import resolve_name
 
@@ -76,6 +78,114 @@ def _location(system_socpak, translations):
                     "container": system_socpak, "resolved": True}
     return {"system": system.capitalize(), "body": candidates[0],
             "container": system_socpak, "resolved": False}
+
+
+# Item types an NPC wears that are part of its body rather than gear: these
+# are never lootable, and listing them would bury the real answers.
+_BODY_TYPE_PREFIXES = ("Char_Body", "Char_Head", "Char_Hair", "Char_Lens",
+                       "Char_Skin", "Char_Flair",
+                       # Teeth and creature collars sit on this accessory port
+                       "Char_Accessory_Head",
+                       # The NPC's own mobiGlas is not something you can take
+                       "MobiGlas")
+_BODY_TYPES = {("Display", "Personal")}
+
+
+def _is_gear(meta):
+    """True for items a player can take off a downed NPC."""
+    attach = meta.get("attachDef") or {}
+    item_type = attach.get("type") or ""
+    if (item_type, attach.get("subType") or "") in _BODY_TYPES:
+        return False
+    return bool(item_type) and not item_type.startswith(_BODY_TYPE_PREFIXES)
+
+
+def _worn_sources(loot, tag_path, item_meta, cache_dir):
+    """Resolve every actor's default loadout to lootable gear.
+
+    Returns (worn_by, npc_loadouts): item guid -> number of NPC types that
+    wear or carry it, and actor className -> its gear list. The per-actor
+    detail lives only in npc_loadouts: interning it into sourceSets would make
+    nearly every set unique (a chance per actor) and grow the file fivefold.
+    See npc_loadouts for the model and why chances are estimates.
+    """
+    files = LoadoutFiles(os.path.join(cache_dir, "Data"))
+    npc = NpcLoadouts(loot, tag_path, files)
+    guid_by_class = {m["className"].lower(): g for g, m in item_meta.items()
+                     if m.get("className")}
+
+    worn_by = collections.Counter()
+    npc_out = {}
+    for actor_guid, actor in sorted(npc.actors().items(), key=lambda kv: kv[1]["className"]):
+        gear = []
+        for cls, info in npc.resolve(actor_guid).items():
+            guid = guid_by_class.get(cls.lower())
+            if not guid or not _is_gear(item_meta[guid]):
+                continue
+            chance = round(info["chance"], 4)
+            gear.append({"item": item_meta[guid]["className"], "group": info["group"],
+                         "chance": chance})
+            worn_by[guid] += 1
+        if gear:
+            npc_out[actor["className"]] = sorted(gear, key=lambda g: (g["group"], g["item"]))
+    print(f"  NPC loadouts: {len(npc_out)}/{len(npc.actors())} actors with gear, "
+          f"{len(worn_by)} items worn or carried, {len(files)} loadout files, "
+          f"{len(npc.missing_files)} referenced files missing")
+    return worn_by, npc_out
+
+
+def _npc_locations(loot, tag_path, translations, socpak_index):
+    """Where each actor spawns, via the location templates that request it.
+
+    Returns (templates_out, npc_out): location template className -> name,
+    placed bodies and system tags; actor className -> the templates that can
+    spawn it and how (ambient population and/or module spawns). Templates are
+    stored once and referenced, since a faction's actors share most of them.
+    See npc_locations for the match rule and what is not covered.
+    """
+    templates = loot.get("locationTemplates", {})
+    hosts = collections.defaultdict(dict)          # template guid -> {socpak: n}
+    for socpak, found in socpak_index.get("templates", {}).items():
+        for guid, n in found.items():
+            hosts[guid][socpak] = n
+    placed = resolve_placements(socpak_index, nodes=socpak_index.get("templates", {}))
+
+    def places_for(guid):
+        by_body = collections.Counter()
+        for socpak, n in hosts.get(guid, {}).items():
+            for system, mult in placed.get(socpak, {}).items():
+                loc = _location(system, translations)
+                body = loc["body"] if loc["resolved"] else f"{loc['body']} (unnamed)"
+                by_body[(loc["system"], body)] += n * mult
+        return [{"system": s, "body": b, "instances": c}
+                for (s, b), c in sorted(by_body.items())]
+
+    index = SpawnIndex(templates, tag_path)
+    used = set()
+    npc_out = {}
+    for actor in sorted(loot.get("actorLoadouts", {}).values(), key=lambda a: a["className"]):
+        hits = index.match(actor.get("tags", []))
+        if not hits:
+            continue
+        npc_out[actor["className"]] = sorted(
+            ({"template": templates[g]["className"], "spawn": sorted(kinds)}
+             for g, kinds in hits.items()),
+            key=lambda h: h["template"])
+        used.update(hits)
+
+    templates_out = {}
+    for guid in used:
+        rec = templates[guid]
+        templates_out[rec["className"]] = {
+            "name": template_name(rec, tag_path, translations),
+            "places": places_for(guid),
+            "systems": system_tags(rec, tag_path),
+        }
+    located = sum(1 for t in templates_out.values() if t["places"] or t["systems"])
+    print(f"  NPC locations: {len(npc_out)} actors tied to {len(templates_out)} location "
+          f"templates ({located} placed or system-tagged), "
+          f"{len(index.requests)} specific spawn requests")
+    return dict(sorted(templates_out.items())), npc_out
 
 
 def build_loot_locations(ctx) -> dict:
@@ -136,7 +246,16 @@ def build_loot_locations(ctx) -> dict:
 
     # Only items CIG marked lootable are swept; everything else can only ever
     # come back empty and would bloat the file with negative results.
-    candidates = [g for g, t in item_tags.items() if not can_loot or can_loot in t]
+    print("  Resolving NPC default loadouts...")
+    worn_by, npc_loadouts = _worn_sources(loot, tag_path, item_meta, cache_dir)
+    print("  Resolving NPC spawn locations...")
+    location_templates, npc_locations = _npc_locations(loot, tag_path, translations,
+                                                       socpak_index)
+
+    # Gear an NPC spawns with can be stripped off its body whether or not CIG
+    # also flagged the item for container loot, so worn items join the sweep.
+    candidates = [g for g, t in item_tags.items()
+                  if not can_loot or can_loot in t or g in worn_by]
     print(f"  Resolving loot sources for {len(candidates)} lootable items...")
 
     def group_sources(raw):
@@ -196,11 +315,12 @@ def build_loot_locations(ctx) -> dict:
                     "lootTable": s_["lootTable"],
                     "entry": s_["entry"],
                 })
+        worn = worn_by.get(guid, 0)
         grouped = group_sources(sources)
         # An item is reachable if a placed container can roll it, or if a
-        # lootable NPC carries it. Actors have no socpak placement of their
-        # own, so they must be counted separately or corpse-only loot reads
-        # as unobtainable.
+        # lootable NPC carries or wears it. Actors have no socpak placement of
+        # their own, so they must be counted separately or corpse-only loot
+        # reads as unobtainable.
         placed = [g for g in grouped
                   if g.get("kind") == "actor"
                   or presets_out.get(g["preset"], {}).get("totalContainers")]
@@ -213,10 +333,13 @@ def build_loot_locations(ctx) -> dict:
                                  translations) or meta["className"],
             "lootTags": sorted(tag_path.get(t, t) for t in item_tags[guid]
                                if tag_path.get(t, "").startswith(_LOOT_TAG_PREFIX)),
-            "reachable": bool(placed),
+            "reachable": bool(placed) or bool(worn),
             "sourceSet": set_id,
         }
-        if not grouped:
+        if worn:
+            # Count only; which NPCs and how likely is in npcLoadouts.
+            record["wornBy"] = worn
+        elif not grouped:
             record["blockedBy"] = model.blocked_reason(guid)
         elif not placed:
             record["blockedBy"] = "matching presets are not placed in any system container"
@@ -243,4 +366,7 @@ def build_loot_locations(ctx) -> dict:
         "sourceSets": source_sets,
         "items": items_out,
         "actors": {k: v for k, v in sorted(actors_out.items())},
+        "npcLoadouts": npc_loadouts,
+        "npcLocations": npc_locations,
+        "locationTemplates": location_templates,
     }

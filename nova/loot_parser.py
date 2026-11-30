@@ -42,12 +42,23 @@ _RECORD_TYPES = frozenset({
     "SubHarvestableConfigRecord",
     "HarvestablePreset",
     "LootV3SecondaryChoicesSingleLayerRecord",
-    # Entity records are scanned only for the handful of NPCs and creatures
-    # that carry their own LootConfig (lootable corpses).
+    # Entity records are scanned for the handful of NPCs and creatures that
+    # carry their own LootConfig (lootable corpses), and for the default
+    # loadout every actor spawns wearing (see npc_loadouts).
     "EntityClassDefinition",
+    # NPC loadout bundles. An actor's default loadout points at one or more
+    # assortments; each assortment rolls one option per named group.
+    "SLoadoutAssortment",
+    "LoadoutKit",
+    # Mission locations: their standing population and module spawns name
+    # NPCs by character tags, which is how an actor is tied to a place.
+    "MissionLocationTemplate",
 })
 
 _CACHE_NAME = "parsed_loot.json"
+# Bumped whenever the cached shape changes, so an old cache is reparsed
+# instead of silently lacking the new sections.
+_CACHE_SCHEMA = 3
 
 
 def _refs(elem, *names):
@@ -265,6 +276,165 @@ def _parse_slot_preset(elem):
     return {"configs": configs}
 
 
+def _parse_requirement(elem):
+    """SLoadoutRequirement* -> a small boolean tree over tag GUIDs.
+
+    Shapes seen in the data: `SLoadoutRequirementTags` (RequiredTags all
+    present, BannedTags all absent), `SLoadoutRequirementOR` over a list of
+    requirements, and `SLoadoutRequirementNOT` around one. Anything else is
+    kept as `unknown` so the evaluator can treat it as "may pass" rather than
+    silently dropping the group.
+    """
+    if elem is None:
+        return None
+    if elem.tag == "SLoadoutRequirementTags":
+        req = elem.find("RequiredTags")
+        ban = elem.find("BannedTags")
+        return {"tags": {
+            "required": [r.get("value", "") for r in req.findall("Reference")] if req is not None else [],
+            "banned": [r.get("value", "") for r in ban.findall("Reference")] if ban is not None else [],
+        }}
+    if elem.tag == "SLoadoutRequirementOR":
+        reqs = elem.find("Requirements")
+        return {"or": [_parse_requirement(c) for c in (reqs if reqs is not None else [])]}
+    if elem.tag == "SLoadoutRequirementAND":
+        reqs = elem.find("Requirements")
+        return {"and": [_parse_requirement(c) for c in (reqs if reqs is not None else [])]}
+    if elem.tag == "SLoadoutRequirementNOT":
+        inv = elem.find("RequirementToInvert")
+        child = inv[0] if inv is not None and len(inv) else None
+        return {"not": _parse_requirement(child)}
+    return {"unknown": elem.tag}
+
+
+def _parse_loadout_spec(elem):
+    """One SItemPortLoadout*Params element -> a resolvable spec.
+
+    xml        path to a Scripts/Loadouts file (an item tree on disk)
+    items      inline item tree (Manual), flattened to class names, with any
+               nested non-manual loadouts kept in `nested`
+    record     a LoadoutKit record GUID
+    assortments SLoadoutAssortment GUIDs to roll (RandomGenerated)
+    base       an Outfit wrapper; its BaseLoadout children are the real specs
+    """
+    tag = elem.tag
+    if tag == "SItemPortLoadoutXMLParams":
+        return {"xml": elem.get("loadoutPath", "")}
+    if tag == "SItemPortLoadoutRecordParams":
+        return {"record": elem.get("loadoutRecord", "")}
+    if tag == "SItemPortLoadoutRandomGeneratedParams":
+        refs = elem.find("LoadoutAssortments")
+        return {"assortments": [r.get("value", "") for r in refs.findall("Reference")]
+                if refs is not None else []}
+    if tag == "SItemPortLoadoutOutfitParams":
+        # BaseLoadout is always applied (usually the body). `Outfits` holds
+        # alternative outfits keyed by context tags, each a list of loadouts
+        # worn together. InventoryItems go into the actor's inventory.
+        base = elem.find("BaseLoadout")
+        outfits = []
+        for o in elem.iter("SItemPortLoadoutOutfitTagParams"):
+            lo = o.find("Loadouts")
+            outfits.append([_parse_loadout_spec(c) for c in (lo if lo is not None else [])])
+        inv = [i.get("entityClassName", "") for i in elem.iter("SLoadoutInventoryItem")
+               if i.get("entityClassName")]
+        return {"base": [_parse_loadout_spec(c) for c in (base if base is not None else [])],
+                "outfits": outfits, "inventory": inv}
+    if tag == "SItemPortLoadoutManualParams":
+        items, nested = [], []
+        for entry in elem.iter("SItemPortLoadoutEntryParams"):
+            cls = entry.get("entityClassName", "")
+            if cls:
+                items.append(cls)
+            lo = entry.find("loadout")
+            if lo is not None:
+                for child in lo:
+                    # Manual children are already covered by iter() above.
+                    if child.tag != "SItemPortLoadoutManualParams":
+                        nested.append(_parse_loadout_spec(child))
+        return {"items": items, "nested": nested}
+    return {"unknown": tag}
+
+
+def _parse_assortment(elem):
+    """SLoadoutAssortment -> its groups, each a requirement plus options."""
+    groups = []
+    for g in elem.iter("SGroupedLoadouts"):
+        req = g.find("Requirement")
+        lo = g.find("Loadouts")
+        groups.append({
+            "group": g.get("Group", ""),
+            "requirement": _parse_requirement(req[0]) if req is not None and len(req) else None,
+            "options": [_parse_loadout_spec(c) for c in (lo if lo is not None else [])],
+        })
+    return {"groups": groups}
+
+
+def _parse_actor_loadout(elem):
+    """Default loadout and tag GUIDs of an actor entity, or None if not one."""
+    if elem.find(".//SActorComponentParams") is None:
+        return None
+    lo = elem.find(".//SEntityComponentDefaultLoadoutParams/loadout")
+    specs = [_parse_loadout_spec(c) for c in (lo if lo is not None else [])]
+    tags = elem.find("tags")
+    return {
+        "category": elem.get("Category", ""),
+        "tags": [r.get("value", "") for r in tags.findall("Reference")] if tags is not None else [],
+        "loadout": specs,
+    }
+
+
+def _char_tags(settings, name):
+    block = settings.find(name)
+    if block is None:
+        return []
+    return [r.get("value", "") for r in block.iter("Reference") if r.get("value")]
+
+
+def _parse_location_template(elem):
+    """MissionLocationTemplate -> tags, name strings and NPC spawn requests.
+
+    Two kinds of spawn request live here. `AutoSpawnSettings` (capitalised)
+    is the location's standing population; `SpawnDescription_NPCOption`
+    wraps a lowercase `autoSpawnSettings` inside a location module (waves,
+    defenders). Both pick actors by character tags. With
+    `includeLocationAISpawnTags` set, the template's own `aiSpawnTags` join
+    the positive set.
+    """
+    def refs_under(name):
+        block = elem.find(f".//{name}")
+        if block is None:
+            return []
+        return [r.get("value", "") for r in block.iter("Reference") if r.get("value")]
+
+    spawns = []
+    for opt in elem.iter("SpawnDescription_NPCOption"):
+        s = opt.find("autoSpawnSettings")
+        if s is None:
+            continue
+        spawns.append({
+            "kind": "module",
+            "name": s.get("name", ""),
+            "includeLocationTags": opt.get("includeLocationAISpawnTags") == "1",
+            "positive": _char_tags(s, "positiveCharacterTags"),
+            "negative": _char_tags(s, "negativeCharacterTags"),
+        })
+    for s in elem.iter("AutoSpawnSettings"):
+        spawns.append({
+            "kind": "ambient",
+            "name": s.get("name", ""),
+            "includeLocationTags": False,
+            "positive": _char_tags(s, "positiveCharacterTags"),
+            "negative": _char_tags(s, "negativeCharacterTags"),
+        })
+    return {
+        "generalTags": refs_under("generalTags"),
+        "aiSpawnTags": refs_under("aiSpawnTags"),
+        "strings": [{"tag": v.get("tag", ""), "string": v.get("string", "")}
+                    for v in elem.iter("MissionStringVariant")],
+        "spawns": spawns,
+    }
+
+
 def parse_loot_records(xml_path, cache_dir=None):
     """Stream Game2.xml once and return the loot graph.
 
@@ -276,18 +446,24 @@ def parse_loot_records(xml_path, cache_dir=None):
         if os.path.getmtime(cache_file) >= os.path.getmtime(xml_path):
             with open(cache_file, "r", encoding="utf-8") as f:
                 data = json.load(f)
-            print(f"  Loaded cached loot graph "
-                  f"({len(data['slotPresets'])} slot presets, "
-                  f"{len(data['tablesV2']) + len(data['tablesV3'])} loot tables)")
-            return data
-        print("  Cached loot graph is older than Game2.xml - reparsing.")
+            if data.get("schema") == _CACHE_SCHEMA:
+                print(f"  Loaded cached loot graph "
+                      f"({len(data['slotPresets'])} slot presets, "
+                      f"{len(data['tablesV2']) + len(data['tablesV3'])} loot tables)")
+                return data
+            print("  Cached loot graph has an older schema - reparsing.")
+        else:
+            print("  Cached loot graph is older than Game2.xml - reparsing.")
 
     print("  Parsing loot graph...")
     start = time.time()
     out = {
+        "schema": _CACHE_SCHEMA,
         "poolFilters": {}, "archetypesV2": {}, "archetypesV3": {},
         "tablesV2": {}, "tablesV3": {}, "slotPresets": {}, "subConfigs": {},
         "harvestablePresets": {}, "secondaryChoices": {}, "entityLoot": {},
+        "assortments": {}, "loadoutKits": {}, "actorLoadouts": {},
+        "locationTemplates": {},
     }
     parsers = {
         "PoolFilterRecord": ("poolFilters", _parse_pool_filter),
@@ -354,6 +530,25 @@ def parse_loot_records(xml_path, cache_dir=None):
                 configs = _loot_configs(elem)
                 if configs:
                     out["entityLoot"][guid] = {"className": class_name, "lootConfigs": configs}
+                actor = _parse_actor_loadout(elem)
+                if actor is not None:
+                    actor["className"] = class_name
+                    out["actorLoadouts"][guid] = actor
+            elif rtype == "SLoadoutAssortment":
+                rec = _parse_assortment(elem)
+                rec["className"] = class_name
+                out["assortments"][guid] = rec
+            elif rtype == "MissionLocationTemplate":
+                rec = _parse_location_template(elem)
+                if rec["spawns"]:
+                    rec["className"] = class_name
+                    out["locationTemplates"][guid] = rec
+            elif rtype == "LoadoutKit":
+                lo = elem.find("loadout")
+                out["loadoutKits"][guid] = {
+                    "className": class_name,
+                    "loadout": [_parse_loadout_spec(c) for c in (lo if lo is not None else [])],
+                }
         elem.clear()
         if root is not None:
             root.clear()
@@ -362,7 +557,9 @@ def parse_loot_records(xml_path, cache_dir=None):
           f"{len(out['archetypesV2'])} V2 / {len(out['archetypesV3'])} V3 archetypes, "
           f"{len(out['tablesV2'])} V2 / {len(out['tablesV3'])} V3 tables, "
           f"{len(out['slotPresets'])} slot presets, {len(out['subConfigs'])} sub-configs, "
-          f"{len(out['entityLoot'])} entities with loot ({time.time() - start:.0f}s)")
+          f"{len(out['entityLoot'])} entities with loot, "
+          f"{len(out['actorLoadouts'])} actors, {len(out['assortments'])} loadout assortments "
+          f"({time.time() - start:.0f}s)")
 
     if cache_file:
         with open(cache_file, "w", encoding="utf-8") as f:

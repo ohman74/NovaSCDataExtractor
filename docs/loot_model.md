@@ -132,6 +132,75 @@ reachable only through SpawnWith will read as unreachable.
 `LootConfig`. They are emitted in the `actors` section rather than tied to a
 socpak, because an NPC's location is a spawn-system question, not a placement.
 
+### 6. NPCs can be stripped of what they spawn wearing
+
+A loot table is only what an NPC carries *on top of* its gear. The gear itself
+comes from the actor's default loadout and can be taken off the body, so an
+item can be obtainable without appearing in any loot pool. The worked example
+is the Outback Molehill Brown set: tagged `LootFaction > Salamanders`, and worn
+as a full outfit (`salamander_light_15.xml`) by the light Salamanders snipers
+and techies. The loot tables alone never show that.
+
+The chain (`nova/npc_loadouts.py`):
+
+```
+actor EntityClassDefinition (has SActorComponentParams)
+   SEntityComponentDefaultLoadoutParams/loadout
+      Outfit     BaseLoadout always + one of Outfits + InventoryItems
+      RandomGen  SLoadoutAssortment refs, one picked
+      XML        Scripts/Loadouts/... item tree, nested <Loadout loadout=...>
+      Manual     inline item tree
+      Record     LoadoutKit
+SLoadoutAssortment
+   SGroupedLoadouts Group="Outfit" | "PrimaryWeapon" | ...
+      Requirement  tag test against the actor
+      Loadouts     options, one rolled per group
+```
+
+Requirements are evaluated against the actor's own tags, descendant-inclusive
+like loot selectors (`PU_sniper_Elite` satisfies `PU_sniper`). That is what
+keeps an elite sniper out of the plain sniper's outfits (`LB_Elite` banned)
+and in the black-cloak ones (`LB_Elite` required). Tags the engine sets at
+spawn time (`ItemPorts > ActorModelTag` for gender, `PopulationManager >
+Environment`) can go either way, so they never exclude a group.
+
+Chances are estimates: every roll is treated as uniform over its options,
+because the data carries no weights for them, and an item reached by several
+paths keeps its highest chance rather than a combined one. Body parts, teeth,
+creature collars and the NPC's own mobiGlas are filtered out as not lootable.
+
+### 7. Where an NPC spawns comes from location templates
+
+No record names an actor by GUID. Places request NPCs by character tags
+(`nova/npc_locations.py`):
+
+```
+socpak entity  SMissionLocationObjectMetadataParams template=<GUID>
+   MissionLocationTemplate
+      AutoSpawnSettings            standing population ("ambient")
+      SpawnDescription_NPCOption   module spawns: waves, defenders ("module")
+         positive/negativeCharacterTags, includeLocationAISpawnTags
+actor <tags>                       AI > Faction > X, AI > Archetype > ...
+```
+
+`build_socpak_loot_index` collects template GUIDs per socpak in the same pass
+as loot containers, and `resolve_placements` walks them up to system and body
+the same way. The match rule is inferred: positive tags must be on the actor
+or be an ancestor of one of its tags, negative tags must not be. Requests whose
+positive set has no faction, mission or subsumption tag (e.g. only
+`AI > CombatState > Armed`) are skipped as too generic to place anyone.
+
+Worked example: the Salamanders resolve to the QV Breaker Station templates
+(`AsteroidClusters_Nyx_Rockcracker*`), placed in the Glaciem Ring and Keeger
+Belt rockcracker segments in Nyx, which matches what players report.
+
+Not covered: missions and contracts (they pick a location at runtime from a
+tag search, so they say what could appear, not where an NPC lives), ship
+crews, and NPCs spawned by mission scripts (e.g. hijack missions). Those
+actors get no `npcLocations` entry. Planet outposts are partly placed
+procedurally and often resolve only to the system named in the template's
+tags (`systems`).
+
 ## The `LootGeneration > Event` branch
 
 17 tags, with the number of items carrying each. Sub-branches matter: searching
@@ -159,13 +228,26 @@ initially read as 8 items instead of 50.
 
 ## Output
 
-`output/<channel>/loot_locations.json`, four sections:
+`output/<channel>/loot_locations.json`, seven sections:
 
 - `presets` - slot preset to physical placements (socpak, body, system)
 - `sourceSets` - deduplicated source lists. 3,715 lootable items collapse to
   ~174 distinct sets, which is what keeps the file around 5 MB instead of 83
-- `items` - item to `sourceSet` index, plus `reachable` and `blockedBy`
+- `items` - item to `sourceSet` index, plus `reachable` and `blockedBy`, and
+  `wornBy` (number of NPC types that spawn wearing or carrying it)
 - `actors` - NPC/corpse loot tables
+- `npcLoadouts` - actor to the gear it spawns with: `item`, the loadout
+  `group` it came from, and the estimated `chance`
+- `npcLocations` - actor to the location templates that can spawn it, with
+  `spawn` saying how (`ambient`, `module`)
+- `locationTemplates` - template to its display `name`, the `places`
+  (system, body, instances) it is placed at, and the `systems` its own tags
+  name, as a fallback when it has no socpak placement
+
+Worn gear is kept out of `sourceSets` on purpose. A chance per actor makes
+nearly every set unique, which grew the file fivefold when it was inlined.
+Items worn by NPCs are swept even without `CanGenerateAsLoot`, and count as
+`reachable`.
 
 `reachable` and `blockedBy` are carried explicitly because an empty source list
 is otherwise ambiguous between "not loot" and "gated behind something". The
@@ -183,6 +265,9 @@ py -m nova.loot_query arma_barrel_supp_s2_03 --verbose
 ## Known limitations
 
 - **SpawnWith is not a reachability path** (see 4 above).
+- **Worn-gear chances assume uniform rolls** (see 6 above), and some
+  loadout files referenced by records do not exist in the build (test and
+  marketing paths); those are counted and skipped.
 - **Body naming is localisation-driven.** A placement resolves to a body by
   walking the system-container path outwards and taking the first segment the
   localisation knows (`Stanton1=Hurston`, `Pyro4=Pyro IV`). Containers with no
