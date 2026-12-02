@@ -112,6 +112,14 @@ _LOCATION_TEMPLATE_RE = re.compile(
     r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.S,
 )
+# An entity placed directly in a socpak names its class GUID. Used to find
+# NPCs that are not spawned by tag at all but sit in the layout (e.g. the
+# shipjackers aboard a hijacked 890 Jump).
+_ENTITY_CLASS_RE = re.compile(
+    r"entityclassguid.{0,8}?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.S,
+)
 _TEXT_MEMBERS = (".entxml", ".xml", ".rmxml")
 
 
@@ -121,7 +129,7 @@ def _socpak_rel(cache_dir, path):
     return path[len(root):].replace(os.sep, "/") if path.startswith(root) else path
 
 
-def build_socpak_loot_index(cache_dir):
+def build_socpak_loot_index(cache_dir, entity_guids=None):
     """Index every ObjectContainer socpak for placed loot containers.
 
     Returns {"containers": {rel: {"presets": {guid: count}}},
@@ -130,6 +138,10 @@ def build_socpak_loot_index(cache_dir):
 
     `templates` ties MissionLocationTemplate records (and through their spawn
     requests, NPCs) to socpaks, so they resolve to places the same way.
+
+    With `entity_guids` (lowercase GUIDs), `entities` additionally maps each
+    socpak to how many of those entity classes it places directly:
+    {rel: {guid: count}}. Each placed entity counts once.
 
     Only socpaks that place at least one loot container land in `containers`,
     but `refs` is collected for every socpak so the caller can walk the
@@ -151,6 +163,8 @@ def build_socpak_loot_index(cache_dir):
     index = {}
     refs = {}
     templates = {}
+    entities = {}
+    wanted = {g.lower() for g in (entity_guids or ())}
     for root, _dirs, files in os.walk(oc_dir):
         for fn in files:
             if not fn.lower().endswith(".socpak"):
@@ -162,6 +176,7 @@ def build_socpak_loot_index(cache_dir):
             linked = set()
             hosted = Counter()
             hosted_summary = set()
+            placed = Counter()
             try:
                 z = zipfile.ZipFile(full)
             except (zipfile.BadZipFile, OSError):
@@ -179,6 +194,10 @@ def build_socpak_loot_index(cache_dir):
                     found = set(_SOCPAK_REF_RE.findall(data))
                     found_templates = set(_LOCATION_TEMPLATE_RE.findall(data))
                     if info.filename.lower().endswith(".entxml"):
+                        if wanted:
+                            for guid in _ENTITY_CLASS_RE.findall(data):
+                                if guid in wanted:
+                                    placed[guid] += 1
                         for guid in found_templates:
                             hosted[guid] += 1
                         # One entxml member per placed instance, so each
@@ -204,12 +223,15 @@ def build_socpak_loot_index(cache_dir):
                 hosted.setdefault(guid, 1)
             if hosted:
                 templates[rel] = dict(hosted)
+            if placed:
+                entities[rel] = dict(placed)
             if presets:
                 index[rel] = {"presets": dict(presets), "refs": refs[rel]}
 
     # Keep the full reference graph so placement chains stay walkable even
     # through intermediate socpaks that hold no loot themselves.
-    return {"containers": index, "refs": refs, "templates": templates}
+    return {"containers": index, "refs": refs, "templates": templates,
+            "entities": entities}
 
 
 def resolve_placements(socpak_index, nodes=None):

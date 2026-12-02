@@ -25,7 +25,7 @@ import re
 
 from ..loot_match import TagIndex, LootModel
 from ..npc_loadouts import LoadoutFiles, NpcLoadouts
-from ..npc_locations import SpawnIndex, system_tags, template_name
+from ..npc_locations import SpawnResolver, system_tags, template_name
 from ..socpak_parser import build_socpak_loot_index, resolve_placements
 from ..utils import resolve_name
 
@@ -135,24 +135,41 @@ def _worn_sources(loot, tag_path, item_meta, cache_dir):
 
 
 def _npc_locations(loot, tag_path, translations, socpak_index):
-    """Where each actor spawns, via the location templates that request it.
+    """Where each actor spawns, and which missions spawn it.
 
-    Returns (templates_out, npc_out): location template className -> name,
-    placed bodies and system tags; actor className -> the templates that can
-    spawn it and how (ambient population and/or module spawns). Templates are
-    stored once and referenced, since a faction's actors share most of them.
-    See npc_locations for the match rule and what is not covered.
+    Returns (templates_out, npc_locations, missions_out, npc_missions):
+
+      templates_out   location template className -> name, placed bodies and
+                      the systems its own tags name
+      npc_locations   actor className -> location templates that request it
+                      ("template", "spawn": how) and socpaks that place it
+                      directly ("socpak", "count", "places")
+      missions_out    mission GUID / contract id -> kind, name, title, giver
+      npc_missions    actor className -> missions that spawn it ("mission",
+                      "via": how, "inferred" when tied by folder name only)
+
+    Templates and missions are stored once and referenced, since a faction's
+    actors share most of them. See npc_locations for the four chains and the
+    match rule.
     """
+    resolver = SpawnResolver(loot, tag_path)
+    actor_name = {g: a["className"] for g, a in resolver.actors.items()}
+    # Lootable corpses are not actors (no AI), but they are placed in layouts
+    # the same way, so chain 4 finds them too.
+    corpse_name = {g: e["className"] for g, e in loot.get("entityLoot", {}).items()
+                   if g not in actor_name}
     templates = loot.get("locationTemplates", {})
+
     hosts = collections.defaultdict(dict)          # template guid -> {socpak: n}
     for socpak, found in socpak_index.get("templates", {}).items():
         for guid, n in found.items():
             hosts[guid][socpak] = n
-    placed = resolve_placements(socpak_index, nodes=socpak_index.get("templates", {}))
+    nodes = list(socpak_index.get("templates", {})) + list(socpak_index.get("entities", {}))
+    placed = resolve_placements(socpak_index, nodes=nodes)
 
-    def places_for(guid):
+    def bodies(socpaks):
         by_body = collections.Counter()
-        for socpak, n in hosts.get(guid, {}).items():
+        for socpak, n in socpaks.items():
             for system, mult in placed.get(socpak, {}).items():
                 loc = _location(system, translations)
                 body = loc["body"] if loc["resolved"] else f"{loc['body']} (unnamed)"
@@ -160,32 +177,115 @@ def _npc_locations(loot, tag_path, translations, socpak_index):
         return [{"system": s, "body": b, "instances": c}
                 for (s, b), c in sorted(by_body.items())]
 
-    index = SpawnIndex(templates, tag_path)
+    npc_loc = collections.defaultdict(list)
     used = set()
-    npc_out = {}
-    for actor in sorted(loot.get("actorLoadouts", {}).values(), key=lambda a: a["className"]):
-        hits = index.match(actor.get("tags", []))
-        if not hits:
+    for guid, rec in templates.items():
+        for actor, how in resolver.resolve(rec, rec.get("aiSpawnTags", [])).items():
+            npc_loc[actor_name[actor]].append({"template": rec["className"],
+                                               "spawn": sorted(how)})
+            used.add(guid)
+
+    # Chain 4: actors placed straight into a socpak layout.
+    unplaced_hosts = collections.defaultdict(set)   # actor guid -> mission socpaks
+    for socpak, found in socpak_index.get("entities", {}).items():
+        where = bodies({socpak: 1})
+        for actor, n in found.items():
+            name = actor_name.get(actor) or corpse_name.get(actor)
+            if not name:
+                continue
+            npc_loc[name].append({"socpak": socpak, "count": n, "places": where})
+            if not where and actor in actor_name:
+                unplaced_hosts[actor].add(socpak)
+
+    def text(raw):
+        return resolve_name(raw, translations) if raw else ""
+
+    missions_out = {}
+    npc_mis = collections.defaultdict(dict)        # actor name -> {id: entry}
+
+    def add(actor, mid, how, inferred=False):
+        entry = npc_mis[actor_name[actor]].setdefault(mid, {"mission": mid, "via": set()})
+        entry["via"].update(how)
+        if inferred:
+            entry["inferred"] = True
+
+    def describe_mission(guid, rec):
+        missions_out.setdefault(guid, {"kind": "mission", "name": rec["className"],
+                                       "title": text(rec["title"]), "giver": text(rec["giver"])})
+
+    def describe_contract(cid, rec):
+        missions_out.setdefault(cid, {"kind": "contract", "name": rec["debugName"],
+                                      "title": text(rec["title"]), "giver": text(rec["giver"])})
+
+    missions = loot.get("missionEntries", {})
+    for guid, rec in missions.items():
+        if rec.get("notForRelease"):
             continue
-        npc_out[actor["className"]] = sorted(
-            ({"template": templates[g]["className"], "spawn": sorted(kinds)}
-             for g, kinds in hits.items()),
-            key=lambda h: h["template"])
-        used.update(hits)
+        hits = resolver.resolve(rec)
+        if hits:
+            describe_mission(guid, rec)
+        for actor, how in hits.items():
+            add(actor, guid, how)
+
+    contracts = loot.get("contracts", {})
+    ctemplates = loot.get("contractTemplates", {})
+    contracts_by_template = collections.defaultdict(list)
+    for cid, rec in contracts.items():
+        if rec.get("notForRelease"):
+            continue
+        contracts_by_template[rec.get("template", "")].append(cid)
+        tmpl = ctemplates.get(rec.get("template", ""), {})
+        # A contract runs its template, so the template's requests apply too.
+        merged = {key: rec.get(key, []) + tmpl.get(key, [])
+                  for key in ("spawns", "ships", "entities")}
+        hits = resolver.resolve(merged)
+        if hits:
+            describe_contract(cid, rec)
+        for actor, how in hits.items():
+            add(actor, cid, how)
+
+    # Mission content that no system places is spawned by a mission script.
+    # The script itself is server-side, so tie the socpak to missions whose
+    # module lives in a folder of the same name.
+    for actor, socpaks in unplaced_hosts.items():
+        for socpak in socpaks:
+            how = {f"placed:{socpak}"}
+            for tguid, tmpl in ctemplates.items():
+                if tmpl.get("notForRelease") or not resolver.folder_matches(socpak, tmpl["modules"]):
+                    continue
+                for cid in contracts_by_template.get(tguid, []):
+                    describe_contract(cid, contracts[cid])
+                    add(actor, cid, how, inferred=True)
+            for mguid, rec in missions.items():
+                if rec.get("notForRelease") or not resolver.folder_matches(socpak, [rec["module"]]):
+                    continue
+                describe_mission(mguid, rec)
+                add(actor, mguid, how, inferred=True)
 
     templates_out = {}
     for guid in used:
         rec = templates[guid]
         templates_out[rec["className"]] = {
             "name": template_name(rec, tag_path, translations),
-            "places": places_for(guid),
+            "places": bodies(hosts.get(guid, {})),
             "systems": system_tags(rec, tag_path),
         }
+    npc_missions = {
+        actor: sorted(({**e, "via": sorted(e["via"])} for e in entries.values()),
+                      key=lambda e: (missions_out[e["mission"]]["kind"],
+                                     missions_out[e["mission"]]["name"]))
+        for actor, entries in sorted(npc_mis.items())
+    }
+    npc_locations = {a: sorted(v, key=lambda e: (e.get("template", ""), e.get("socpak", "")))
+                     for a, v in sorted(npc_loc.items())}
     located = sum(1 for t in templates_out.values() if t["places"] or t["systems"])
-    print(f"  NPC locations: {len(npc_out)} actors tied to {len(templates_out)} location "
-          f"templates ({located} placed or system-tagged), "
-          f"{len(index.requests)} specific spawn requests")
-    return dict(sorted(templates_out.items())), npc_out
+    either = set(npc_locations) | set(npc_missions)
+    print(f"  NPC locations: {len(npc_locations)} actors tied to {len(templates_out)} location "
+          f"templates ({located} placed or system-tagged) or placed directly; "
+          f"{len(npc_missions)} actors tied to {len(missions_out)} missions/contracts; "
+          f"{len(either)}/{len(actor_name)} actors covered, "
+          f"{len(resolver.ships)} crewed ships")
+    return dict(sorted(templates_out.items())), npc_locations, missions_out, npc_missions
 
 
 def build_loot_locations(ctx) -> dict:
@@ -211,7 +311,11 @@ def build_loot_locations(ctx) -> dict:
     model = LootModel(loot, tag_index, item_tags)
 
     print("  Indexing socpak loot placements...")
-    socpak_index = build_socpak_loot_index(cache_dir)
+    # Actor GUIDs are passed so the same socpak pass finds NPCs placed
+    # directly in a layout (see npc_locations, chain 4).
+    socpak_index = build_socpak_loot_index(cache_dir,
+                                           entity_guids=set(loot.get("actorLoadouts", {}))
+                                           | set(loot.get("entityLoot", {})))
     placements = resolve_placements(socpak_index)
 
     # preset guid -> placements. A preset placed in no system container is
@@ -249,8 +353,8 @@ def build_loot_locations(ctx) -> dict:
     print("  Resolving NPC default loadouts...")
     worn_by, npc_loadouts = _worn_sources(loot, tag_path, item_meta, cache_dir)
     print("  Resolving NPC spawn locations...")
-    location_templates, npc_locations = _npc_locations(loot, tag_path, translations,
-                                                       socpak_index)
+    (location_templates, npc_locations,
+     missions_out, npc_missions) = _npc_locations(loot, tag_path, translations, socpak_index)
 
     # Gear an NPC spawns with can be stripped off its body whether or not CIG
     # also flagged the item for container loot, so worn items join the sweep.
@@ -369,4 +473,6 @@ def build_loot_locations(ctx) -> dict:
         "npcLoadouts": npc_loadouts,
         "npcLocations": npc_locations,
         "locationTemplates": location_templates,
+        "npcMissions": npc_missions,
+        "missions": dict(sorted(missions_out.items())),
     }

@@ -169,37 +169,59 @@ because the data carries no weights for them, and an item reached by several
 paths keeps its highest chance rather than a combined one. Body parts, teeth,
 creature collars and the NPC's own mobiGlas are filtered out as not lootable.
 
-### 7. Where an NPC spawns comes from location templates
+### 7. Where an NPC spawns, and which missions spawn it
 
-No record names an actor by GUID. Places request NPCs by character tags
-(`nova/npc_locations.py`):
+Four chains put an actor into the world (`nova/npc_locations.py`):
 
 ```
-socpak entity  SMissionLocationObjectMetadataParams template=<GUID>
-   MissionLocationTemplate
-      AutoSpawnSettings            standing population ("ambient")
-      SpawnDescription_NPCOption   module spawns: waves, defenders ("module")
-         positive/negativeCharacterTags, includeLocationAISpawnTags
-actor <tags>                       AI > Faction > X, AI > Archetype > ...
+1. tag request   MissionLocationTemplate / MissionBrokerEntry /
+                 Contract (+ its ContractTemplate)
+                    AutoSpawnSettings            standing population ("ambient")
+                    SpawnDescription_NPCOption   module spawns ("module")
+                       positive/negativeCharacterTags, includeLocationAISpawnTags
+                 actor <tags>   AI > Faction > X, AI > Archetype > ...
+2. ship crew     SpawnDescription_Ship (ship entity tags)
+                    crewed ship  SEntityComponentCrewManifestParams
+                       CrewManifest  CrewData entityClassDefinition=<actor>
+3. named entity  entityClassDefinition=<actor or crewed ship> in the record
+4. placed entity socpak entity  entityclassguid=<actor>
 ```
 
-`build_socpak_loot_index` collects template GUIDs per socpak in the same pass
-as loot containers, and `resolve_placements` walks them up to system and body
-the same way. The match rule is inferred: positive tags must be on the actor
-or be an ancestor of one of its tags, negative tags must not be. Requests whose
+Location templates resolve to places: `build_socpak_loot_index` collects
+template GUIDs and directly placed actor GUIDs per socpak in the same pass as
+loot containers, and `resolve_placements` walks them up to system and body.
+Missions and contracts choose their location at runtime from a tag search, so
+they are reported as *which mission* instead (`npcMissions`, `missions`).
+Contracts marked `notForRelease` are skipped.
+
+The tag match rule is inferred: positive tags must be on the actor or be an
+ancestor of one of its tags, negative tags must not be. NPC requests whose
 positive set has no faction, mission or subsumption tag (e.g. only
 `AI > CombatState > Armed`) are skipped as too generic to place anyone.
 
-Worked example: the Salamanders resolve to the QV Breaker Station templates
-(`AsteroidClusters_Nyx_Rockcracker*`), placed in the Glaciem Ring and Keeger
-Belt rockcracker segments in Nyx, which matches what players report.
+Worked examples:
 
-Not covered: missions and contracts (they pick a location at runtime from a
-tag search, so they say what could appear, not where an NPC lives), ship
-crews, and NPCs spawned by mission scripts (e.g. hijack missions). Those
-actors get no `npcLocations` entry. Planet outposts are partly placed
+- **Salamanders** resolve to the QV Breaker Station templates
+  (`AsteroidClusters_Nyx_Rockcracker*`), placed in the Glaciem Ring and Keeger
+  Belt rockcracker segments in Nyx, which matches what players report.
+- **890 Jump shipjackers** are chain 4: placed aboard
+  `PU/HijackedShips/890j_cover.socpak`, which no system places because the
+  server-side hijack mission script spawns it. The script is not in the client
+  data, so the socpak is tied to missions whose module lives in a folder of
+  the same name (`HijackedShips` to `Missions/PU/Missions/HijackedShip/`),
+  giving the NorthRock "Boarding Action In Progress" contract. Links made this
+  way carry `inferred: true`. Only the first folder below `PU/` is compared;
+  deeper folders (`derelict/.../space/component`) tied common NPCs to hundreds
+  of unrelated missions.
+- **Ship crews** come out as `via: crew:<ship class>`, e.g. the Idris boarding
+  crews of the NorthRock group bounties.
+
+Not covered: civilians and city populace (spawned by the population system,
+not by records this pass reads), and most lootable corpses, which are neither
+requested by tag nor placed by class GUID. Planet outposts are partly placed
 procedurally and often resolve only to the system named in the template's
-tags (`systems`).
+tags (`systems`). Template names can carry runtime placeholders
+(`~mission(NearbyLocation)`).
 
 ## The `LootGeneration > Event` branch
 
@@ -228,7 +250,7 @@ initially read as 8 items instead of 50.
 
 ## Output
 
-`output/<channel>/loot_locations.json`, seven sections:
+`output/<channel>/loot_locations.json`, nine sections:
 
 - `presets` - slot preset to physical placements (socpak, body, system)
 - `sourceSets` - deduplicated source lists. 3,715 lootable items collapse to
@@ -238,11 +260,18 @@ initially read as 8 items instead of 50.
 - `actors` - NPC/corpse loot tables
 - `npcLoadouts` - actor to the gear it spawns with: `item`, the loadout
   `group` it came from, and the estimated `chance`
-- `npcLocations` - actor to the location templates that can spawn it, with
-  `spawn` saying how (`ambient`, `module`)
+- `npcLocations` - actor to where it spawns: location templates
+  (`template`, `spawn`: `ambient`, `module`, `crew:<ship>`) and socpaks that
+  place it directly (`socpak`, `count`, `places`; empty `places` means
+  mission content)
 - `locationTemplates` - template to its display `name`, the `places`
   (system, body, instances) it is placed at, and the `systems` its own tags
   name, as a fallback when it has no socpak placement
+- `npcMissions` - actor to the missions and contracts that spawn it
+  (`mission` key, `via`: `module`, `ambient`, `named`, `crew:<ship>`,
+  `placed:<socpak>`; `inferred` when tied by folder name only)
+- `missions` - mission GUID or contract id to `kind`, `name`, localised
+  `title` and `giver`. Contract ids match `Id` in `missions.json`
 
 Worn gear is kept out of `sourceSets` on purpose. A chance per actor makes
 nearly every set unique, which grew the file fivefold when it was inlined.

@@ -53,12 +53,19 @@ _RECORD_TYPES = frozenset({
     # Mission locations: their standing population and module spawns name
     # NPCs by character tags, which is how an actor is tied to a place.
     "MissionLocationTemplate",
+    # Missions and contracts request NPCs and crewed ships the same way, but
+    # pick their location at runtime; they are reported as "which mission".
+    "MissionBrokerEntry",
+    "ContractGenerator",
+    "ContractTemplate",
+    # Ship crews: a crewed ship entity points at a manifest naming actors.
+    "CrewManifest",
 })
 
 _CACHE_NAME = "parsed_loot.json"
 # Bumped whenever the cached shape changes, so an old cache is reparsed
 # instead of silently lacking the new sections.
-_CACHE_SCHEMA = 3
+_CACHE_SCHEMA = 4
 
 
 def _refs(elem, *names):
@@ -406,6 +413,29 @@ def _parse_location_template(elem):
             return []
         return [r.get("value", "") for r in block.iter("Reference") if r.get("value")]
 
+    rec = {
+        "generalTags": refs_under("generalTags"),
+        "aiSpawnTags": refs_under("aiSpawnTags"),
+        "strings": [{"tag": v.get("tag", ""), "string": v.get("string", "")}
+                    for v in elem.iter("MissionStringVariant")],
+    }
+    rec.update(_spawn_requests(elem))
+    return rec
+
+
+def _spawn_requests(elem):
+    """Every NPC, ship and direct-entity spawn request under an element.
+
+    spawns    NPCs by character tags. `AutoSpawnSettings` (capitalised) is a
+              location's standing population ("ambient");
+              `SpawnDescription_NPCOption` wraps a lowercase
+              `autoSpawnSettings` in a module, mission or contract ("module").
+    ships     ships by entity tags (`SpawnDescription_Ship`). The ship's
+              CrewManifest then names the actors aboard.
+    entities  entity classes named outright (`entityClassDefinition=`, e.g. a
+              NavPointSpawnInformation). Most are props; the caller keeps the
+              ones that are actors or crewed ships.
+    """
     spawns = []
     for opt in elem.iter("SpawnDescription_NPCOption"):
         s = opt.find("autoSpawnSettings")
@@ -426,13 +456,85 @@ def _parse_location_template(elem):
             "positive": _char_tags(s, "positiveCharacterTags"),
             "negative": _char_tags(s, "negativeCharacterTags"),
         })
-    return {
-        "generalTags": refs_under("generalTags"),
-        "aiSpawnTags": refs_under("aiSpawnTags"),
-        "strings": [{"tag": v.get("tag", ""), "string": v.get("string", "")}
-                    for v in elem.iter("MissionStringVariant")],
-        "spawns": spawns,
+    ships = []
+    for s in elem.iter("SpawnDescription_Ship"):
+        pos = s.find("tags")
+        neg = s.find("negativeTags")
+        positive = [r.get("value", "") for r in pos.iter("Reference")] if pos is not None else []
+        if not positive:
+            continue
+        ships.append({
+            "includeLocationTags": s.get("includeLocationAISpawnTags") == "1",
+            "positive": positive,
+            "negative": [r.get("value", "") for r in neg.iter("Reference")] if neg is not None else [],
+        })
+    entities = sorted({e.get("entityClassDefinition") for e in elem.iter()
+                       if e.get("entityClassDefinition")})
+    return {"spawns": spawns, "ships": ships, "entities": entities}
+
+
+def _parse_mission_entry(elem):
+    """MissionBrokerEntry -> display strings plus its spawn requests."""
+    rec = {
+        "title": elem.get("title", ""),
+        "giver": elem.get("missionGiver", ""),
+        "module": elem.get("missionModule", ""),
+        "notForRelease": elem.get("notForRelease") == "1",
     }
+    rec.update(_spawn_requests(elem))
+    return rec
+
+
+def _parse_contract_template(elem):
+    """ContractTemplate -> mission modules it runs plus its spawn requests."""
+    rec = {
+        "modules": sorted({e.get("module") for e in elem.iter() if e.get("module")}),
+        "notForRelease": elem.get("notForRelease") == "1",
+    }
+    rec.update(_spawn_requests(elem))
+    return rec
+
+
+def _string_param(elem, name):
+    for p in elem.iter("ContractStringParam"):
+        if p.get("param") == name:
+            return p.get("value", "")
+    return ""
+
+
+def _parse_contract_generator(elem):
+    """ContractGenerator -> one entry per Contract / CareerContract.
+
+    A generator holds handlers, each holding many contracts. The contract is
+    the unit players see (its `id` is what missions.json lists), and it runs
+    a ContractTemplate whose spawn requests apply on top of its own.
+    """
+    out = []
+    handlers = [h for h in elem.iter() if h.tag.startswith("ContractGeneratorHandler")]
+    for handler in handlers:
+        params = handler.find("contractParams")
+        contractor = _string_param(params, "Contractor") if params is not None else ""
+        for c in handler.iter():
+            if c.tag not in ("Contract", "CareerContract") or not c.get("id"):
+                continue
+            rec = {
+                "id": c.get("id"),
+                "debugName": c.get("debugName", ""),
+                "notForRelease": c.get("notForRelease") == "1",
+                "template": c.get("template", ""),
+                "title": _string_param(c, "Title"),
+                "giver": _string_param(c, "Contractor") or contractor,
+                "handler": handler.get("debugName", ""),
+            }
+            rec.update(_spawn_requests(c))
+            out.append(rec)
+    return out
+
+
+def _parse_crew_manifest(elem):
+    """CrewManifest -> the actor entity GUIDs aboard."""
+    return [c.get("entityClassDefinition") for c in elem.iter("CrewData")
+            if c.get("entityClassDefinition")]
 
 
 def parse_loot_records(xml_path, cache_dir=None):
@@ -463,7 +565,8 @@ def parse_loot_records(xml_path, cache_dir=None):
         "tablesV2": {}, "tablesV3": {}, "slotPresets": {}, "subConfigs": {},
         "harvestablePresets": {}, "secondaryChoices": {}, "entityLoot": {},
         "assortments": {}, "loadoutKits": {}, "actorLoadouts": {},
-        "locationTemplates": {},
+        "locationTemplates": {}, "missionEntries": {}, "contracts": {},
+        "contractTemplates": {}, "crewManifests": {}, "crewedShips": {},
     }
     parsers = {
         "PoolFilterRecord": ("poolFilters", _parse_pool_filter),
@@ -534,13 +637,38 @@ def parse_loot_records(xml_path, cache_dir=None):
                 if actor is not None:
                     actor["className"] = class_name
                     out["actorLoadouts"][guid] = actor
+                crew = elem.find(".//SEntityComponentCrewManifestParams")
+                if crew is not None and crew.get("crewManifest"):
+                    tags = elem.find("tags")
+                    out["crewedShips"][guid] = {
+                        "className": class_name,
+                        "manifest": crew.get("crewManifest"),
+                        "tags": [r.get("value", "") for r in tags.findall("Reference")]
+                        if tags is not None else [],
+                    }
+            elif rtype == "MissionBrokerEntry":
+                rec = _parse_mission_entry(elem)
+                if rec["spawns"] or rec["ships"] or rec["entities"]:
+                    rec["className"] = class_name
+                    out["missionEntries"][guid] = rec
+            elif rtype == "ContractTemplate":
+                rec = _parse_contract_template(elem)
+                rec["className"] = class_name
+                out["contractTemplates"][guid] = rec
+            elif rtype == "ContractGenerator":
+                for rec in _parse_contract_generator(elem):
+                    rec["generator"] = class_name
+                    out["contracts"][rec["id"]] = rec
+            elif rtype == "CrewManifest":
+                out["crewManifests"][guid] = {"className": class_name,
+                                              "actors": _parse_crew_manifest(elem)}
             elif rtype == "SLoadoutAssortment":
                 rec = _parse_assortment(elem)
                 rec["className"] = class_name
                 out["assortments"][guid] = rec
             elif rtype == "MissionLocationTemplate":
                 rec = _parse_location_template(elem)
-                if rec["spawns"]:
+                if rec["spawns"] or rec["ships"]:
                     rec["className"] = class_name
                     out["locationTemplates"][guid] = rec
             elif rtype == "LoadoutKit":
@@ -558,8 +686,10 @@ def parse_loot_records(xml_path, cache_dir=None):
           f"{len(out['tablesV2'])} V2 / {len(out['tablesV3'])} V3 tables, "
           f"{len(out['slotPresets'])} slot presets, {len(out['subConfigs'])} sub-configs, "
           f"{len(out['entityLoot'])} entities with loot, "
-          f"{len(out['actorLoadouts'])} actors, {len(out['assortments'])} loadout assortments "
-          f"({time.time() - start:.0f}s)")
+          f"{len(out['actorLoadouts'])} actors, {len(out['assortments'])} loadout assortments, "
+          f"{len(out['locationTemplates'])} location templates, "
+          f"{len(out['missionEntries'])} missions, {len(out['contracts'])} contracts, "
+          f"{len(out['crewedShips'])} crewed ships ({time.time() - start:.0f}s)")
 
     if cache_file:
         with open(cache_file, "w", encoding="utf-8") as f:
