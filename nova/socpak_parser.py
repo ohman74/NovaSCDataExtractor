@@ -102,6 +102,24 @@ _MULTICONFIG_RE = re.compile(
 # Nested object-container references, used to walk a module up to the system
 # container that places it (module -> set -> PU/system/<system>/<body>.socpak).
 _SOCPAK_REF_RE = re.compile(r"objectcontainers/([a-z0-9_/\-]+\.socpak)")
+# Entities that stand in for a mission location point at their
+# MissionLocationTemplate. The property is spelled differently across member
+# formats (`SMissionLocationObjectMetadataParams template=` in entxml,
+# `missionlocationtemplate=` in the summary xml) and entxml again separates
+# name and GUID with NUL bytes, hence the loose gap.
+_LOCATION_TEMPLATE_RE = re.compile(
+    r"missionlocation\w*.{0,60}?template.{0,8}?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.S,
+)
+# An entity placed directly in a socpak names its class GUID. Used to find
+# NPCs that are not spawned by tag at all but sit in the layout (e.g. the
+# shipjackers aboard a hijacked 890 Jump).
+_ENTITY_CLASS_RE = re.compile(
+    r"entityclassguid.{0,8}?"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    re.S,
+)
 _TEXT_MEMBERS = (".entxml", ".xml", ".rmxml")
 
 
@@ -111,11 +129,19 @@ def _socpak_rel(cache_dir, path):
     return path[len(root):].replace(os.sep, "/") if path.startswith(root) else path
 
 
-def build_socpak_loot_index(cache_dir):
+def build_socpak_loot_index(cache_dir, entity_guids=None):
     """Index every ObjectContainer socpak for placed loot containers.
 
     Returns {"containers": {rel: {"presets": {guid: count}}},
-             "refs": {rel: {child_rel: instance_count}}}
+             "refs": {rel: {child_rel: instance_count}},
+             "templates": {rel: {location_template_guid: instance_count}}}
+
+    `templates` ties MissionLocationTemplate records (and through their spawn
+    requests, NPCs) to socpaks, so they resolve to places the same way.
+
+    With `entity_guids` (lowercase GUIDs), `entities` additionally maps each
+    socpak to how many of those entity classes it places directly:
+    {rel: {guid: count}}. Each placed entity counts once.
 
     Only socpaks that place at least one loot container land in `containers`,
     but `refs` is collected for every socpak so the caller can walk the
@@ -136,6 +162,9 @@ def build_socpak_loot_index(cache_dir):
 
     index = {}
     refs = {}
+    templates = {}
+    entities = {}
+    wanted = {g.lower() for g in (entity_guids or ())}
     for root, _dirs, files in os.walk(oc_dir):
         for fn in files:
             if not fn.lower().endswith(".socpak"):
@@ -145,6 +174,9 @@ def build_socpak_loot_index(cache_dir):
             presets = Counter()
             seen_refs = Counter()
             linked = set()
+            hosted = Counter()
+            hosted_summary = set()
+            placed = Counter()
             try:
                 z = zipfile.ZipFile(full)
             except (zipfile.BadZipFile, OSError):
@@ -160,7 +192,14 @@ def build_socpak_loot_index(cache_dir):
                     for guid in _MULTICONFIG_RE.findall(data):
                         presets[guid] += 1
                     found = set(_SOCPAK_REF_RE.findall(data))
+                    found_templates = set(_LOCATION_TEMPLATE_RE.findall(data))
                     if info.filename.lower().endswith(".entxml"):
+                        if wanted:
+                            for guid in _ENTITY_CLASS_RE.findall(data):
+                                if guid in wanted:
+                                    placed[guid] += 1
+                        for guid in found_templates:
+                            hosted[guid] += 1
                         # One entxml member per placed instance, so each
                         # member votes once no matter how often it names the
                         # child.
@@ -170,6 +209,7 @@ def build_socpak_loot_index(cache_dir):
                         # Summary members establish the edge but say nothing
                         # about how many copies exist.
                         linked.update(found)
+                        hosted_summary.update(found_templates)
             # A socpak always names itself; that self-reference is noise.
             seen_refs.pop(rel.lower(), None)
             linked.discard(rel.lower())
@@ -179,15 +219,22 @@ def build_socpak_loot_index(cache_dir):
             for child in linked:
                 seen_refs.setdefault(child, 1)
             refs[rel] = dict(seen_refs)
+            for guid in hosted_summary:
+                hosted.setdefault(guid, 1)
+            if hosted:
+                templates[rel] = dict(hosted)
+            if placed:
+                entities[rel] = dict(placed)
             if presets:
                 index[rel] = {"presets": dict(presets), "refs": refs[rel]}
 
     # Keep the full reference graph so placement chains stay walkable even
     # through intermediate socpaks that hold no loot themselves.
-    return {"containers": index, "refs": refs}
+    return {"containers": index, "refs": refs, "templates": templates,
+            "entities": entities}
 
 
-def resolve_placements(socpak_index):
+def resolve_placements(socpak_index, nodes=None):
     """Walk each loot-bearing socpak up to the system containers placing it.
 
     Returns {socpak_rel_path: {system socpak rel path: instance_count}}, where
@@ -229,8 +276,10 @@ def resolve_placements(socpak_index):
         cache[node] = total
         return total
 
+    if nodes is None:
+        nodes = socpak_index.get("containers", {})
     return {rel: dict(sorted(instances(rel.lower(), set()).items()))
-            for rel in socpak_index.get("containers", {})}
+            for rel in nodes}
 
 
 def build_ship_storage_index(cache_dir):
