@@ -299,6 +299,12 @@ def build_loot_locations(ctx) -> dict:
     tag_index = TagIndex(tags)
     tag_path = {g: (v.get("Path") or "") for g, v in tags.items()}
     can_loot = next((g for g, p in tag_path.items() if p == _CAN_LOOT_PATH), "")
+    if not can_loot:
+        # Without the flag every item is swept, which multiplies the file
+        # with non-loot entries and leaves `lootTags` empty. That has only
+        # happened when the tag database was read wrong, so say it loudly.
+        print(f"  [WARN] tag '{_CAN_LOOT_PATH}' not found: sweeping every item. "
+              "Check tags.json before using loot_locations.json.")
 
     item_tags, item_meta = {}, {}
     for entry in items_by_class.values():

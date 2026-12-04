@@ -1327,7 +1327,7 @@ Object map keyed by tag GUID (TagName is NOT unique — same name can appear in 
 }
 ```
 
-Parsed by `nova/tag_db_parser.py` via line-based indent-stack traversal because the source file's outer XML is intentionally malformed (CIG ships it with `</TagDatabase.TagDatabase></Record>` on one line with no matching opening `<Record>`). ET.parse fails on it; the line-based parser is robust to this. `Path` is the ` > `-joined ancestor chain for human-readable disambiguation. `Description` is **plain English text** when present (not an `@LOC` key) — this is one of the few exceptions to the project's loc-everywhere rule.
+Parsed by `nova/tag_db_parser.py` line by line, with the hierarchy taken from element nesting (a `<Record __type="Tag">` line opens a tag, a `</Record>` line closes the innermost open one) and not from indentation, which mixes spaces and tabs in SC 5.0. The parse is line-based because the source file's outer XML is intentionally malformed (CIG ships it with `</TagDatabase.TagDatabase></Record>` on one line with no matching opening `<Record>`). ET.parse fails on it; the line-based parser is robust to this. `Path` is the ` > `-joined ancestor chain for human-readable disambiguation. `Description` is **plain English text** when present (not an `@LOC` key) — this is one of the few exceptions to the project's loc-everywhere rule.
 
 ## Contracts & reputation
 

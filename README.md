@@ -295,7 +295,7 @@ Cache files land per channel in `./cache/<channel>/`, plus one shared file at `.
 - `cache/rsi_flight_ready.json`: RSI ship-matrix snapshot (shared by Live and PTU; refetched at the start of every run)
 - `cache/<channel>/Data/`: unpacked game files, per-record XML and the assembled `Game2.xml`
 - `cache/<channel>/parsed_*.json`: results of the `Game2.xml` stream parse, one file per record family (`items`, `vehicles`, `guids`, `manufacturers`, `ammo`, `inventory`, `ifcs_modifiers`, `gimbal_modifiers`, `crafting`, `gpp`, `recoil_configs`, `recoil_modifiers`, `weapon_recoil_configs`, `misfire_defs`, `blueprint_pools`, `faction_reputation`, `standings`, `reputation_scopes`, `localities`, `contract_rewards`, `scenario_rewards`, `mission_types`, `contract_templates`, `mission_scenarios`)
-- `cache/<channel>/parsed_tags.json`: tag database
+- `cache/<channel>/parsed_tags.json`: tag database (rewritten on every run from the unpacked `TagDatabase` record; read back only when that record is missing)
 - `cache/<channel>/parsed_loot.json`: loot graph (carries a schema version; an older schema is reparsed)
 - `cache/<channel>/parsed_ship_storage.json`: per-ship interior PersonalStorage placement counts
 - `cache/<channel>/cosmetic_variants.json`: ship ClassNames flagged by the cosmetic classifier
