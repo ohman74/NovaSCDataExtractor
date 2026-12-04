@@ -52,6 +52,8 @@ from .builders.tags import build_tags
 from .builders.mission_types import build_mission_types
 from .builders.scenarios import build_scenarios
 from .builders.loot import build_loot_locations
+from .builders.contracts import build_contracts
+from .builders.reputation_scopes import build_reputation_scopes
 
 
 class BuildContext:
@@ -257,6 +259,8 @@ BUILDERS = {
     "mission_types":      ("mission_types.json",      build_mission_types),
     "scenarios":          ("scenarios.json",          build_scenarios),
     "loot_locations":     ("loot_locations.json",     build_loot_locations),
+    "contracts":          ("contracts.json",          build_contracts),
+    "reputation_scopes":  ("reputation_scopes.json",  build_reputation_scopes),
 }
 
 

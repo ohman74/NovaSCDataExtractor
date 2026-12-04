@@ -1329,6 +1329,102 @@ Object map keyed by tag GUID (TagName is NOT unique — same name can appear in 
 
 Parsed by `nova/tag_db_parser.py` via line-based indent-stack traversal because the source file's outer XML is intentionally malformed (CIG ships it with `</TagDatabase.TagDatabase></Record>` on one line with no matching opening `<Record>`). ET.parse fails on it; the line-based parser is robust to this. `Path` is the ` > `-joined ancestor chain for human-readable disambiguation. `Description` is **plain English text** when present (not an `@LOC` key) — this is one of the few exceptions to the project's loc-everywhere rule.
 
+## Contracts & reputation
+
+`contracts.json`, `reputation_scopes.json` and the reputation fields of `factions.json`, `standings.json` and `mission_board.json` are built from unforge's per-record files under `Libs/Foundry/Records/` (helpers in `nova/record_files.py`), not from the `Game2.xml` stream parse. GUIDs are resolved to ClassNames through the catalogs on `BuildContext`.
+
+Times, cooldowns and distances are emitted as authored. The records carry no unit, so a consumer has to establish the unit against the game before converting.
+
+### `contracts.json` fields
+
+Builder: `builders/contracts.py`. Sources: `Records/contracts/contractgenerator/**` (`ContractGenerator` → `generators/ContractGeneratorHandler_*` → contract lists) and `Records/contracts/contracttemplates/**` (`ContractTemplate`). One entry per contract. Layers resolve template → handler → contract, later wins.
+
+| Field | Source |
+|---|---|
+| `Id` | contract `@id` (matches `Id` in `missions.json`) |
+| `Kind` | `Career` (`CareerContract`), `Contract`, `Legacy` (`ContractLegacy`), `Intro` (inside `introContracts`), `PvpBounty` (inside `PVPBountyContract`) |
+| `ClassName` | contract `@debugName`, else the handler's |
+| `GeneratorClassName`, `HandlerKind`, `HandlerDebugName` | generator record tag suffix; handler tag after `ContractGeneratorHandler_`; handler `@debugName` |
+| `Title`, `TitleKey`, `Description`, `Contractor` | `stringParamOverrides/ContractStringParam@param` = `Title` / `Description` / `Contractor`, contract over handler; localized. `~mission(...)` tokens are filled at runtime and left as is |
+| `NotForRelease`, `WorkInProgress` | contract or handler `@notForRelease` / `@workInProgress` |
+| `TemplateClassName`, `TemplateNotForRelease` | contract `@template` → `ContractTemplate` |
+| `MissionBrokerEntryGUID` | `ContractLegacy@missionBrokerEntry` (joins `mission_board.json` `GUID`) |
+| `MissionTypeClassName` | `@missionTypeOverride` (contract, then handler), else template `ContractDisplayInfo@type` |
+| `FactionClassName`, `ReputationScopeClassName` | handler `@factionReputation`, `@reputationScope` |
+| `StandingMinClassName`, `StandingMaxClassName` | contract `@minStanding`, `@maxStanding` |
+| `BoardAvailability` | `defaultAvailability@missionBoardAvailability` (`None` / `Career` / `Notice`) |
+| `LocalGeneratorScope` | `localGeneratorParams/LocalContractGeneratorParams@scope` |
+| `RequiredActiveScenarios` | `required_active_scenarios/Reference` → `scenarios.json` |
+| `Prerequisites` | handler `defaultAvailability/prerequisites` merged with contract `additionalPrerequisites`: `Localities`, `LocationGUIDs`, `LocationProperties`, `Reputations` (faction, scope, min/max standing, `IncludeWhenSharing`), `CompletedContractTags`, `CrimeStats` |
+| `Illegal` | `ContractBoolParam` `Illegal`, else template `ContractDisplayInfo@illegal` |
+| `Availability` | `defaultAvailability` attributes, overridden by `boolParamOverrides` / `intParamOverrides` of handler and contract: `OnceOnly`, `AvailableInPrison`, `CanReacceptAfterAbandoning`, `AbandonedCooldownTime(+Variation)`, `CanReacceptAfterFailing`, `HasPersonalCooldown`, `PersonalCooldownTime(+Variation)`, `HideInMobiGlas`, `NotifyOnAvailable`, `MaxPlayersPerInstance`. From the template: `CanBeShared`, `OnlyOwnerCanComplete`, `HasCompleteButton` (`contractClass/ContractClass_Contract/additionalParams`), `FailIfBecameCriminal`, `FailIfSentToPrison`, `FailIfLeavePrison` (`autoFinishSettings`) |
+| `Generation` | `generationParams/ContractGenerationParams_Legacy` (`MaxInstances`, `MaxInstancesPerPlayer`, `RespawnTime(+Variation)`) and `contractLifeTime/ContractLifeTime` (`InstanceLifeTime(+Variation)`) |
+| `TimeToComplete`, `BuyIn` | `contractResults@timeToComplete`, `@contractBuyInAmount` |
+| `Deadline` | template `contractDeadline` attributes |
+| `Difficulty` | `contractResults/difficulty/ContractDifficulty`: `@difficultyProfile` → `ProfileClassName`; `@mechanicalSkill`, `@mentalLoad`, `@riskOfLoss`, `@gameKnowledge` → `{Label, Score}` where `Score` is the number the enum label ends in |
+| `ReputationResults[]` | `ContractResult_LegacyReputation`: the five `missionResults/Bool` flags decode to `OnMissionResults` (`Success`, `FailedTimeout`, `FailedDeath`, `Aborted`, `Failed`); `contractResultReputationAmounts@factionReputation,@reputationScope,@reward`; `RewardAmount` from the `SReputationRewardAmount` record. Results with the same flags are grouped |
+| `CalculatedReputation` | `ContractResult_CalculatedReputation`: target faction and scope only, the amount is computed at runtime |
+| `Results[]` | every other `ContractResult_*` (CalculatedReward, Reward, Item, ItemsWeighting, CompletionTags, BadgeAward, JournalEntry, ScenarioProgress, VehicleRental, RefundBuyIn, CompletionBounty, BlueprintRewards) with its own attributes |
+| `PartialRewards[]` | template `partialRewardPayout/PartialContractRewards/percentageThresholds/PartialContractRewardRange@minPercentage,@maxPercentage,@currencyRewardMultiplier`; `Reputation[]` from `reputationMultipliers/PartialContractRewardRepAdjustment` |
+| `Params` | `MissionProperty` values of type Integer / Float / Boolean, keyed by `missionVariableName`. A single fixed option is emitted as the value; several options, or a variation, as `{Options: [{Value, Weight, Variation}]}` |
+| `Locations[]` | properties of type Location / Locations / ScopedLocation: `TagTerms` (`DataSetMatchCondition_TagSearch` positive and negative tags), `MaxDistanceKm` / `MinDistanceKm` (`ExcludeDistantLocationsDef` / `ExcludeNearbyLocationsDef`), `MinLocations` / `MaxLocations`, `Conditions` (`LocationCondition_*` under the faction, class, function, size, other and relative filters) |
+| `ShipSpawns[]`, `NpcSpawns[]`, `EntitySpawns[]` | `MissionPropertyValue_ShipSpawnDescriptions` / `NPCSpawnDescriptions` / `EntitySpawnDescriptions`: groups → slots → weighted options with tags, amounts and, for NPCs, the `autoSpawnSettings` group sizes |
+| `HaulingOrders[]` | `MissionPropertyValue_HaulingOrders`, else the orders on the template's `ObjectiveHandler_Hauling`: `ResourceGUID`, `ResourceClassName`, `ResourceName`, `MinSCU`, `MaxSCU`, `MaxContainerSize`, or `EntityClassName` with `MinAmount` / `MaxAmount` |
+| `OtherProperties` | property name → type for the types not expanded (`Tags`, `Organization`, `MissionItem`, `AIName`, `AutoSpawns`, `Reward`, `CombinedDataSetEntries`, `TimeTrialRace`) |
+| `Modifiers[]` | `MissionModifier_*` from template, handler and contract |
+| `Objectives` | template `objectiveTokens`: number of `ObjectiveToken`, and each `ObjectiveHandler_*` type with its `travelRadiusKM` |
+| `Plugins[]`, `SubContractCount` | `contractPlugins/*`; number of `subContracts/SubContract` |
+
+Resource names: resource types have no record of their own in the DCB. A commodity entity (`Records/entities/commodities/**`) names the resource through its single `ResourceContainerDefaultCompositionEntry@entry` and carries the display name in `SCItemPurchasableParams@displayName`. The `resources.json` catalog is the fallback.
+
+Location class, function and size conditions stay GUIDs: `Records/missiondata/missionlocation{classes,functions,sizes}.xml` list them, but no record names them.
+
+### `reputation_scopes.json` fields
+
+Builder: `builders/reputation_scopes.py`. Sources: `Records/reputation/scopes/**` (`SReputationScopeParams`), `Records/reputation/contexts/**` (`SReputationContextUI`), `Records/factions/factionreputation/**`.
+
+| Field | Source |
+|---|---|
+| `ClassName`, `GUID`, `ScopeName` | tag suffix, `@__ref`, `@scopeName` |
+| `DisplayName`, `Description` | `@displayName`, `@description` → loc |
+| `ReputationCeiling`, `InitialReputation` | `standingMap@reputationCeiling`, `@initialReputation` |
+| `Standings[]` | `standingMap/standings/Reference` → `{ClassName, DisplayName, MinReputation, Gated}`, sorted by `MinReputation` |
+| `FactionClassNames` | factions whose `FactionReputation@reputationContextPropertiesUI` context lists the scope (`primaryScopeContext@scope` or `scopeContextList/SReputationScopeContextUI@scope`) |
+| `PrimaryForFactionClassNames` | factions whose context names the scope as `primaryScopeContext` |
+
+A scope no context lists can still be paid into by a contract; join on `contracts.json` `ReputationResults[].Amounts[].ScopeClassName`.
+
+### Reputation additions to `factions.json`
+
+| Field | Source |
+|---|---|
+| `PrimaryScopeClassName`, `ScopeClassNames` | the faction's `SReputationContextUI`, as above |
+| `HostileAt`, `AlliedAt` | `FactionReputation/hostilityParams@scope,@standing`, `alliedParams@scope,@standing` |
+| `GameFactions[]` | `Faction` records in `Records/factions/*.xml` whose `@factionReputationRef` points at this record: `@factionType`, `@defaultReaction`, `@ableToArrest`, `@policesCriminality`, `@policesLawfulTrespass`, `@noLegalRights`, `alliedFactions/Reference`, `enemyFactions/Reference` |
+| `FactionType` | set when every linked `Faction` record agrees on `@factionType`. The older `Lawful` flag is derived from the class name |
+
+### Reputation additions to `standings.json`
+
+| Field | Source |
+|---|---|
+| `ScopeClassNames` | every scope whose `standingMap` lists the standing (`ScopeClassName` keeps one of them) |
+| `DriftReputation`, `DriftTimeHours` | `SReputationStandingParams@driftReputation`, `@driftTimeHours`; left out when the amount is zero |
+| `PerkDescription` | `@perkDescription` → loc |
+| `RewardBonusFraction` | `SReputationStandingRewardBonusParams@bonusFraction` under `Records/reputation/rewards/missionrewards_bonusuec/**` |
+
+### Planner additions to `mission_board.json`
+
+| Field | Source (`MissionBrokerEntry`) |
+|---|---|
+| `CanReacceptAfterAbandoning`, `AbandonedCooldownTimeVariation`, `CanReacceptAfterFailing`, `HasPersonalCooldown`, `PersonalCooldownTime(+Variation)`, `RespawnTimeVariation`, `OnlyOwnerCanComplete`, `FailIfBecameCriminal`, `FailIfSentToPrison`, `FailIfLeavePrison` | root attributes of the same name. The cooldown values are emitted only when their flag is set |
+| `LocalityClassName` | `@localityAvailable` → `localities.json` |
+| `LocationName` | `@locationMissionAvailable` → `StarMapObject@name` (`Records/starmap/**`) → loc |
+| `CompletionTags` | `completionTags/tags/Reference` → tag names |
+| `RequiredCompletedMissionTags[]` | one entry per `requiredCompletedMissionTags/TagSearchTerm` with `PositiveTags` / `NegativeTags` |
+| `RequiredMissions[]` | `requiredMissions/Reference` → `{GUID, ClassName}` of another entry |
+| `PartialRewards[]` | `partialRewardPayout`, same shape as in `contracts.json` |
+| `Locations`, `ShipSpawns`, `NpcSpawns`, `EntitySpawns`, `HaulingOrders` | `properties/MissionProperty` and the orders on `objectiveTokens`, same shape as in `contracts.json` |
+
 ---
 
 This reference documents all known field sources as of the current codebase. Developers adding new fields should follow the same pattern: extract from XML component, parse in dataforge_parser or entity_parser, build in the appropriate builder function, and document the source path and transformation logic here.
