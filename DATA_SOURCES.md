@@ -1333,7 +1333,51 @@ Parsed by `nova/tag_db_parser.py` via line-based indent-stack traversal because 
 
 `contracts.json`, `reputation_scopes.json` and the reputation fields of `factions.json`, `standings.json` and `mission_board.json` are built from unforge's per-record files under `Libs/Foundry/Records/` (helpers in `nova/record_files.py`), not from the `Game2.xml` stream parse. GUIDs are resolved to ClassNames through the catalogs on `BuildContext`.
 
-Times, cooldowns and distances are emitted as authored. The records carry no unit, so a consumer has to establish the unit against the game before converting.
+Times, cooldowns and distances are emitted as authored. Chance and share values are the one conversion: they are stated as percentages (rule below the unit table).
+
+#### Units
+
+The records carry no unit for most of these values. The units below are our own estimates, set from the value ranges and from how the missions behave in game. None of them is stated in the game data, so a consumer should treat them as assumptions.
+
+| Value | Estimated unit | Basis |
+|-------|----------------|-------|
+| `PersonalCooldownTime`, `AbandonedCooldownTime` and their `Variation` | minutes | The largest values, 2 880 and 10 080, are 48 hours and 7 days |
+| `RespawnTime`, `InstanceLifeTime` and their `Variation` | minutes | Same family of fields as the cooldowns |
+| `Deadline.CompletionTime` | minutes | Counts from accepting the contract. Group bounties 45, data heists 60, hauling 300–480 |
+| `TimeToComplete` | minutes | Read as CIG's estimated duration of the contract, not a timer. Present exactly where a calculated reward is present, and reputation scales with it. The least certain row in this table |
+| `MinSpawnDelay` / `MaxSpawnDelay` on NPC spawns | minutes | Only 0 and -1 on contracts; 5 and 10 on the DestroyNarcotics board entries |
+| Time-valued mission `Params` (`WaveDelay_BP`, `NextWaveDelay_BP`, `AmbushTime_BP`, `ReinforcementsSpawnDelay_BP`, `PrepareTimer_BP`, `PriorityObjective..Time_BP`) | seconds | Wave and ambush timers inside a mission |
+| Distance-valued mission `Params` (`ProximityTrackerDistance_BP`, `ERWave..Distance_BP`, `DistanceFromPosition*_BP`, `ArrivalRange_BP`) | metres | `ProximityTrackerDistance_BP` 20–60 is the range at which the target marker appears. Firm for the ground-combat params, less so for the rest |
+| `BuyIn` | aUEC (UEC from 1.0) | Same currency as the rewards |
+| `MaxContainerSize` on hauling orders | SCU | -1 means no limit set |
+| Chance and share values | percent | Converted by the extractor, see below. -1 means not set |
+
+Units that the source attribute names state themselves, and that are therefore not estimates: `MaxDistanceKm`, `MinDistanceKm`, `TravelRadiusKM`, `DurationSeconds`, `DriftTimeHours`, `MinSCU`, `MaxSCU`.
+
+#### Chance and share values
+
+CIG authors these on two scales, as a fraction (0.25) or as a percentage (25), in places both for one parameter (`AmbushChance_BP` holds 0.05 on some contracts and 15 on others). `nova/mission_units.py` states every one of them as a percentage:
+
+- An Integer property is already a percentage and is left alone. Every Integer chance or percent parameter in the data sits in the 10–100 range.
+- A Float value above 0 and up to 1 is a fraction and is multiplied by 100.
+- Any other Float value is left alone: above 1 it is already a percentage, 0 is 0 on both scales, and -1 means not set.
+- A `Variation` follows the scale of its `Value`.
+
+Converted:
+
+- `contracts.json` `Params` and `mission_board.json` `Properties` of type Float whose variable name contains `chance` or `percent`. The variable name is the only thing in the records that says what such a number measures, so the selection is name-based.
+- `contracts.json` `Results[].Chance` (`BlueprintRewards@chance`, a 0..1 fraction in the source).
+
+Not converted:
+
+- `Weight` on options and spawn slots: a relative weight, not a chance.
+- `PartialRewards[].CurrencyMultiplier`, `PartialRewards[].Reputation[].Multiplier`, `Results[].RefundMultiplier` and `standings.json` `RewardBonusFraction`: multipliers, as their names say.
+- `missions.json` `BlueprintRewards[].PoolChance` and `blueprints.json` `RewardSources[].EffectiveChance`: still 0.0..1.0.
+
+Limits of the rule:
+
+- A Float value of exactly 1 is read as 100 %.
+- A Float percentage that is really below 1 % would be read as a fraction. None is known; `RacePlusPercent_*` (1.25–20) is the closest.
 
 ### `contracts.json` fields
 
@@ -1364,9 +1408,9 @@ Builder: `builders/contracts.py`. Sources: `Records/contracts/contractgenerator/
 | `Difficulty` | `contractResults/difficulty/ContractDifficulty`: `@difficultyProfile` → `ProfileClassName`; `@mechanicalSkill`, `@mentalLoad`, `@riskOfLoss`, `@gameKnowledge` → `{Label, Score}` where `Score` is the number the enum label ends in |
 | `ReputationResults[]` | `ContractResult_LegacyReputation`: the five `missionResults/Bool` flags decode to `OnMissionResults` (`Success`, `FailedTimeout`, `FailedDeath`, `Aborted`, `Failed`); `contractResultReputationAmounts@factionReputation,@reputationScope,@reward`; `RewardAmount` from the `SReputationRewardAmount` record. Results with the same flags are grouped |
 | `CalculatedReputation` | `ContractResult_CalculatedReputation`: target faction and scope only, the amount is computed at runtime |
-| `Results[]` | every other `ContractResult_*` (CalculatedReward, Reward, Item, ItemsWeighting, CompletionTags, BadgeAward, JournalEntry, ScenarioProgress, VehicleRental, RefundBuyIn, CompletionBounty, BlueprintRewards) with its own attributes |
+| `Results[]` | every other `ContractResult_*` (CalculatedReward, Reward, Item, ItemsWeighting, CompletionTags, BadgeAward, JournalEntry, ScenarioProgress, VehicleRental, RefundBuyIn, CompletionBounty, BlueprintRewards) with its own attributes. `Chance` on BlueprintRewards is a percentage |
 | `PartialRewards[]` | template `partialRewardPayout/PartialContractRewards/percentageThresholds/PartialContractRewardRange@minPercentage,@maxPercentage,@currencyRewardMultiplier`; `Reputation[]` from `reputationMultipliers/PartialContractRewardRepAdjustment` |
-| `Params` | `MissionProperty` values of type Integer / Float / Boolean, keyed by `missionVariableName`. A single fixed option is emitted as the value; several options, or a variation, as `{Options: [{Value, Weight, Variation}]}` |
+| `Params` | `MissionProperty` values of type Integer / Float / Boolean, keyed by `missionVariableName`. A single fixed option is emitted as the value; several options, or a variation, as `{Options: [{Value, Weight, Variation}]}`. Chance and percent parameters are stated as percentages |
 | `Locations[]` | properties of type Location / Locations / ScopedLocation: `TagTerms` (`DataSetMatchCondition_TagSearch` positive and negative tags), `MaxDistanceKm` / `MinDistanceKm` (`ExcludeDistantLocationsDef` / `ExcludeNearbyLocationsDef`), `MinLocations` / `MaxLocations`, `Conditions` (`LocationCondition_*` under the faction, class, function, size, other and relative filters) |
 | `ShipSpawns[]`, `NpcSpawns[]`, `EntitySpawns[]` | `MissionPropertyValue_ShipSpawnDescriptions` / `NPCSpawnDescriptions` / `EntitySpawnDescriptions`: groups → slots → weighted options with tags, amounts and, for NPCs, the `autoSpawnSettings` group sizes |
 | `HaulingOrders[]` | `MissionPropertyValue_HaulingOrders`, else the orders on the template's `ObjectiveHandler_Hauling`: `ResourceGUID`, `ResourceClassName`, `ResourceName`, `MinSCU`, `MaxSCU`, `MaxContainerSize`, or `EntityClassName` with `MinAmount` / `MaxAmount` |

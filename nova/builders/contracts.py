@@ -15,8 +15,11 @@ Values come from three layers and are resolved in this order, later wins:
 
     template  ->  handler (defaultAvailability, contractParams)  ->  contract
 
-Everything is emitted as authored. Classification (space/ground, threat
-class, crew advice) is left to the consumer.
+Everything is emitted as authored, with one exception: chance and share
+values (`Params` that name a chance or a percentage, and `Results[].Chance`)
+are stated as percentages whichever scale CIG authored them on. The rule is
+in `nova/mission_units.py`. Classification (space/ground, threat class, crew
+advice) is left to the consumer.
 
 Memory: SC 5.0's FTL_CareerBoard generator unpacks to 4.9 GB because unforge
 inlines MissionProperty references inside each other. Generator files are
@@ -39,6 +42,7 @@ import re
 import xml.etree.ElementTree as ET
 
 from ..dataforge_parser import _extract_prereqs, _merge_prereqs
+from ..mission_units import is_fraction_candidate, option_to_percent, to_percent
 from ..record_files import (
     class_name_of, iter_record_files, iter_record_roots, record_class_name,
     records_dir,
@@ -771,6 +775,23 @@ def _scalar(prop):
     return {"Options": out}
 
 
+def _compact(val):
+    """Float as int when integral, matching `_number`."""
+    return int(val) if isinstance(val, float) and val == int(val) else val
+
+
+def _percent(value):
+    """`_scalar` output of a chance or share parameter, as a percentage."""
+    if isinstance(value, dict):
+        for opt in value["Options"]:
+            val, var = option_to_percent(opt["Value"], opt.get("Variation"))
+            opt["Value"] = _compact(val)
+            if "Variation" in opt:
+                opt["Variation"] = _compact(var)
+        return value
+    return _compact(to_percent(value))
+
+
 def _location_out(res, key, prop):
     out = {"Property": key, "Kind": prop["type"]}
     if prop.get("token"):
@@ -982,7 +1003,8 @@ def _results_out(res, results):
         if "entries" in item:
             entry["Entries"] = item["entries"]
         if "pool" in item:
-            entry["Chance"] = item["chance"]
+            # `chance` on a blueprint-pool result is a 0..1 fraction.
+            entry["Chance"] = _compact(to_percent(item["chance"]))
             entry["PoolClassName"] = res.pool(item["pool"])
         out.append(entry)
     return out
@@ -1053,6 +1075,8 @@ def property_sections(res, props, fallback_hauling=(), with_params=True):
         if ptype in ("Integer", "Float", "Boolean"):
             value = _scalar(prop)
             if value is not None:
+                if is_fraction_candidate(key, ptype):
+                    value = _percent(value)
                 params[key] = value
         elif ptype in ("Location", "Locations", "ScopedLocation"):
             locations.append(_location_out(res, key, prop))

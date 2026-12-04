@@ -97,6 +97,7 @@ nova/
 ├── converter.py             DCB → XML, CryXML → XML, Game2.xml assembly
 ├── dataforge_parser.py      Single-pass stream parse of Game2.xml
 ├── record_files.py          Helpers for builders that read per-record XML files directly
+├── mission_units.py         Chance and share values of missions and contracts as percentages
 ├── tag_db_parser.py         TagDatabase → GUID-keyed tag map
 ├── entity_parser.py         Per-entity XML parsing
 ├── vehicle_impl_parser.py   Vehicle implementations: ports, structural parts, variants
@@ -176,7 +177,7 @@ Nineteen JSON datasets in `output/<channel>/`, plus `metadata.json`:
 
 The game has two mission systems. `mission_board.json` holds the `MissionBrokerEntry` records; `contracts.json` holds the ContractGenerator contracts, of which `missions.json` is the blueprint-granting subset (same `Id`).
 
-Each `contracts.json` entry is resolved from three layers, later wins: contract template → generator handler (`defaultAvailability`, `contractParams`) → contract. Values are emitted as authored; classification (space or ground, threat level, crew advice) is left to the consumer.
+Each `contracts.json` entry is resolved from three layers, later wins: contract template → generator handler (`defaultAvailability`, `contractParams`) → contract. Values are emitted as authored, except chance and share values, which are stated as percentages whichever scale CIG authored them on (`nova/mission_units.py`; the same holds for chance and percent `Properties` in `mission_board.json`). Classification (space or ground, threat level, crew advice) is left to the consumer.
 
 | Group | Fields |
 |-------|--------|

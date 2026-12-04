@@ -67,6 +67,9 @@ and the notes above predate these):
 - CompletionTags, RequiredCompletedMissionTags (one entry per TagSearchTerm,
   all must hold) and RequiredMissions: the unlock chain between entries.
 - PartialRewards: payout bands for a partly completed mission.
+- Chance and share values in `Properties` (Float properties that name a
+  chance or a percentage) are stated as percentages whichever scale CIG
+  authored them on. The rule is in nova/mission_units.py.
 - Locations, ShipSpawns, NpcSpawns, EntitySpawns, HaulingOrders: the
   non-scalar properties, in the same shape as contracts.json. `Properties`
   keeps its {"ValueType": ...} discriminator for them.
@@ -75,6 +78,7 @@ and the notes above predate these):
 import os
 import xml.etree.ElementTree as ET
 
+from ..mission_units import is_fraction_candidate, option_to_percent
 from ..record_files import iter_record_roots, records_dir
 from ..utils import safe_bool, safe_float, safe_int
 
@@ -134,12 +138,15 @@ def _load_reputation_reward_amounts(ctx):
     return out
 
 
-def _property_value(vnode, ctx):
+def _property_value(vnode, ctx, key=""):
     """Project one MissionProperty's typed <value> child. See module
-    docstring for which types are expanded vs. reduced to a discriminator."""
+    docstring for which types are expanded vs. reduced to a discriminator.
+    `key` is the property's name; a Float property that names a chance or
+    a percentage is stated as a percentage (nova/mission_units.py)."""
     tag = vnode.tag
     value_type = tag[len("MissionPropertyValue_"):] if tag.startswith("MissionPropertyValue_") else tag
     result = {"ValueType": value_type}
+    as_percent = is_fraction_candidate(key, value_type)
 
     option_info = _OPTION_VALUE_TYPES.get(tag)
     if option_info:
@@ -165,6 +172,11 @@ def _property_value(vnode, ctx):
                 weighting = opt.get("weighting")
                 if weighting is not None:
                     opt_entry["Weight"] = safe_float(weighting)
+                if as_percent and "Value" in opt_entry:
+                    val, var = option_to_percent(opt_entry["Value"], opt_entry.get("Variation"))
+                    opt_entry["Value"] = val
+                    if "Variation" in opt_entry:
+                        opt_entry["Variation"] = var
                 options_out.append(opt_entry)
             result["Options"] = options_out
     elif tag == "MissionPropertyValue_Boolean":
@@ -185,7 +197,7 @@ def _properties(ctx, root):
         value_parent = mp.find("value")
         if value_parent is None or len(value_parent) == 0:
             continue
-        out[key] = _property_value(value_parent[0], ctx)
+        out[key] = _property_value(value_parent[0], ctx, key)
     return out
 
 
