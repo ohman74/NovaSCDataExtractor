@@ -53,11 +53,29 @@ full 2,584-file scan, not guessed):
   gates, personal-cooldown knobs, localityAvailable, invitationMission,
   missionGiverFragmentTags, playerFacingDebugName, linkedMission) are
   likewise omitted.
+
+Added for the reputation planner (all additive; the keys above are unchanged,
+and the notes above predate these):
+
+- Cooldown and failure knobs from the root: CanReacceptAfterAbandoning,
+  AbandonedCooldownTimeVariation, CanReacceptAfterFailing,
+  HasPersonalCooldown, PersonalCooldownTime(+Variation, only when the flag is
+  set), RespawnTimeVariation, OnlyOwnerCanComplete, FailIfBecameCriminal,
+  FailIfSentToPrison, FailIfLeavePrison.
+- LocalityClassName (localityAvailable) and LocationName (the StarMapObject
+  that LocationGUID points at).
+- CompletionTags, RequiredCompletedMissionTags (one entry per TagSearchTerm,
+  all must hold) and RequiredMissions: the unlock chain between entries.
+- PartialRewards: payout bands for a partly completed mission.
+- Locations, ShipSpawns, NpcSpawns, EntitySpawns, HaulingOrders: the
+  non-scalar properties, in the same shape as contracts.json. `Properties`
+  keeps its {"ValueType": ...} discriminator for them.
 """
 
 import os
 import xml.etree.ElementTree as ET
 
+from ..record_files import iter_record_roots, records_dir
 from ..utils import safe_bool, safe_float, safe_int
 
 _SOURCE_SUBDIRS = ("jobboard", "pu_missioninvites", "pu_missions", "testmissions")
@@ -225,7 +243,97 @@ def _reputation_rewards(ctx, root, reward_amounts):
     return out
 
 
-def _build_entry(ctx, root, source, reward_amounts):
+def _load_location_names(ctx):
+    """StarMapObject GUID -> display name, for LocationGUID."""
+    out = {}
+    for _path, root in iter_record_roots(records_dir(ctx, "starmap"), "StarMapObject"):
+        guid = (root.get("__ref") or "").lower()
+        raw = root.get("name", "")
+        if not guid or not raw:
+            continue
+        name = ctx.resolve_name(raw) if raw.startswith("@") else raw
+        if name and not name.startswith("@"):
+            out[guid] = name
+    return out
+
+
+def _tag_names(ctx, node):
+    if node is None:
+        return []
+    out = []
+    for ref in node.iter("Reference"):
+        guid = ref.get("value", "")
+        if guid:
+            tag = ctx.tags.get(guid) or ctx.tags.get(guid.lower()) or {}
+            out.append(tag.get("TagName") or guid)
+    return out
+
+
+def _add_planner_fields(ctx, root, entry, extras):
+    """The additive fields listed at the end of the module docstring."""
+    entry["CanReacceptAfterAbandoning"] = safe_bool(root.get("canReacceptAfterAbandoning"))
+    if entry["CanReacceptAfterAbandoning"]:
+        entry["AbandonedCooldownTimeVariation"] = safe_float(
+            root.get("abandonedCooldownTimeVariation", "0"))
+    entry["CanReacceptAfterFailing"] = safe_bool(root.get("canReacceptAfterFailing"))
+    entry["HasPersonalCooldown"] = safe_bool(root.get("hasPersonalCooldown"))
+    if entry["HasPersonalCooldown"]:
+        entry["PersonalCooldownTime"] = safe_float(root.get("personalCooldownTime", "0"))
+        entry["PersonalCooldownTimeVariation"] = safe_float(
+            root.get("personalCooldownTimeVariation", "0"))
+    entry["RespawnTimeVariation"] = safe_float(root.get("respawnTimeVariation", "0"))
+    entry["OnlyOwnerCanComplete"] = safe_bool(root.get("onlyOwnerCanComplete"))
+    entry["FailIfBecameCriminal"] = safe_bool(root.get("failIfBecameCriminal"))
+    entry["FailIfSentToPrison"] = safe_bool(root.get("failIfSentToPrison"))
+    entry["FailIfLeavePrison"] = safe_bool(root.get("failIfLeavePrison"))
+
+    locality = _cn(ctx.localities, root.get("localityAvailable", ""))
+    if locality:
+        entry["LocalityClassName"] = locality
+    location_name = extras["location_names"].get(
+        root.get("locationMissionAvailable", "").lower())
+    if location_name:
+        entry["LocationName"] = location_name
+
+    completion_tags = _tag_names(ctx, root.find("completionTags"))
+    if completion_tags:
+        entry["CompletionTags"] = completion_tags
+    required_tags = []
+    for term in root.findall("requiredCompletedMissionTags/TagSearchTerm"):
+        term_out = {}
+        positive = _tag_names(ctx, term.find("positiveTags"))
+        negative = _tag_names(ctx, term.find("negativeTags"))
+        if positive:
+            term_out["PositiveTags"] = positive
+        if negative:
+            term_out["NegativeTags"] = negative
+        if term_out:
+            required_tags.append(term_out)
+    if required_tags:
+        entry["RequiredCompletedMissionTags"] = required_tags
+    required_missions = []
+    for ref in root.findall("requiredMissions/Reference"):
+        guid = ref.get("value", "")
+        if not guid:
+            continue
+        required = {"GUID": guid}
+        class_name = extras["entry_names"].get(guid.lower())
+        if class_name:
+            required["ClassName"] = class_name
+        required_missions.append(required)
+    if required_missions:
+        entry["RequiredMissions"] = required_missions
+
+    contracts, resolver = extras["contracts"], extras["resolver"]
+    partial = contracts.parse_partial_rewards(root)
+    if partial:
+        entry["PartialRewards"] = contracts.partial_rewards_out(resolver, partial)
+    entry.update(contracts.mission_property_sections(
+        resolver, root.findall("properties/MissionProperty"),
+        root.find("objectiveTokens")))
+
+
+def _build_entry(ctx, root, source, reward_amounts, extras):
     tag = root.tag
     class_name = tag.split(".", 1)[1] if "." in tag else tag
 
@@ -338,6 +446,7 @@ def _build_entry(ctx, root, source, reward_amounts):
     if properties:
         entry["Properties"] = properties
 
+    _add_planner_fields(ctx, root, entry, extras)
     return entry
 
 
@@ -350,7 +459,10 @@ def build_mission_board(ctx):
 
     reward_amounts = _load_reputation_reward_amounts(ctx)
 
-    out = []
+    # contracts.py imports this module, so its helpers are imported here.
+    from . import contracts
+
+    records = []
     for source in _SOURCE_SUBDIRS:
         source_dir = os.path.join(base, source)
         if not os.path.isdir(source_dir):
@@ -367,7 +479,20 @@ def build_mission_board(ctx):
                     continue
                 if root.get("__type") != "MissionBrokerEntry":
                     continue
-                out.append(_build_entry(ctx, root, source, reward_amounts))
+                records.append((source, root))
+
+    extras = {
+        "location_names": _load_location_names(ctx),
+        "entry_names": {
+            (root.get("__ref") or "").lower():
+                root.tag.split(".", 1)[1] if "." in root.tag else root.tag
+            for _source, root in records
+        },
+        "contracts": contracts,
+        "resolver": contracts._Resolver(ctx),
+    }
+    out = [_build_entry(ctx, root, source, reward_amounts, extras)
+           for source, root in records]
 
     out.sort(key=lambda e: (e["Source"], e["ClassName"]))
     print(f"  Built {len(out)} mission board entries")
