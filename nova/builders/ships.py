@@ -4560,6 +4560,10 @@ def _build_standard_entry(port_name, entity_class, item_record, children, ctx, p
             "WeaponGun.", "Turret.", "TurretBase.", "MissileLauncher.",
             "GroundVehicleMissileLauncher.", "BombLauncher.", "Bomb.",
             "WeaponMining.", "Missile.",
+            # A tractor turret's beam port is typed TractorBeam alone; without
+            # this the beam the ship loadout installs there is dropped and the
+            # turret is exported empty.
+            "TractorBeam", "TowingBeam",
         )
 
         if children:
